@@ -58,10 +58,17 @@ impl<B: BioOwns> DevBio<B> {
     /// Its IO done - submit_owned() and awaited - the rest of its end: its
     /// device and status, if it failed. The box goes before the io ref, which
     /// keeps the device's bioset its bio is put back to.
-    pub fn finish(mut b: BioBox<Self, SetAlloc<DevBio>>) -> Option<(u8, c::blk_status_t)> {
+    pub fn finish(b: BioBox<Self, SetAlloc<DevBio>>) -> Option<(u8, c::blk_status_t)> {
+        Self::finish_sector(b).1
+    }
+
+    /// Like finish(), also returning `bi_iter.bi_sector` (the actual written
+    /// sector returned by `REQ_OP_ZONE_APPEND`).
+    pub fn finish_sector(mut b: BioBox<Self, SetAlloc<DevBio>>) -> (u64, Option<(u8, c::blk_status_t)>) {
+        let sector = b.bio.raw().bi_iter.bi_sector;
         let (ca, status) = b.as_mut().take_end();
         drop(b);
-        (status != 0).then_some((ca.dev_idx, status))
+        (sector, (status != 0).then_some((ca.dev_idx, status)))
     }
 
     /// Its end in its endio, for a bio gathered, whose endio is all its end
@@ -78,7 +85,8 @@ impl<B: BioOwns> DevBio<B> {
         let ca = this.ca.take().expect("a DevBio's end, with no device: it wasn't submitted");
         let status = this.bio.raw().bi_status;
         // by the op, not the ref's kind: a btree node write holds a read ref
-        let ty = if this.bio.op() == c::req_op_REQ_OP_WRITE { MemberErrorType::write } else { MemberErrorType::read };
+        let is_write = matches!(this.bio.op(), c::req_op_REQ_OP_WRITE | c::req_op_REQ_OP_ZONE_APPEND);
+        let ty = if is_write { MemberErrorType::write } else { MemberErrorType::read };
         ca.account_io_result(ty, status == 0);
         if *this.unflushed {
             ca.write_unflushed();
@@ -94,7 +102,8 @@ impl<B: BioOwns> HoldsDev for DevBio<B> {
 
     fn hold(self: Pin<&mut Self>, ca: BlockDev) {
         let this = self.project();
-        *this.unflushed = this.bio.op() == c::req_op_REQ_OP_WRITE && this.bio.raw().bi_iter.bi_size != 0 &&
+        let is_write = matches!(this.bio.op(), c::req_op_REQ_OP_WRITE | c::req_op_REQ_OP_ZONE_APPEND);
+        *this.unflushed = is_write && this.bio.raw().bi_iter.bi_size != 0 &&
             this.bio.opf() & c::REQ_FUA == 0;
         *this.submit_time = local_clock();
         *this.ca = Some(ca);

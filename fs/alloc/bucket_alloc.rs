@@ -221,24 +221,28 @@ impl TransAttempt<'_, '_> {
     fn bucket_alloc_early(&self, ca: &Dev, req: &mut AllocRequest)
         -> Result<Option<OpenBucket>, BchError>
     {
-        let first_bucket = u64::from(ca.mi.get().first_bucket);
+        let (range_min, range_max) = ca.alloc_bucket_range(req.data_type);
+        if range_min >= range_max {
+            return Ok(None);
+        }
         let cursor = &ca.alloc_cursor[req.btree_bitmap as usize];
-        let mut start = first_bucket.max(cursor.get());
+        let mut start = cursor.get().clamp(range_min, range_max - 1);
 
         loop {
             let mut alloc_cursor = start;
-            let ret = self.bucket_alloc_early_from(ca, req, &mut alloc_cursor);
-            if !matches!(ret, Ok(None)) || start == first_bucket {
+            let ret = self.bucket_alloc_early_from(ca, req, &mut alloc_cursor, range_max);
+            if !matches!(ret, Ok(None)) || start == range_min {
                 cursor.set(alloc_cursor);
                 return ret;
             }
-            start = first_bucket;
+            start = range_min;
         }
     }
 
-    /// bucket_alloc_early() from @alloc_cursor, to the end of the device; the
+    /// bucket_alloc_early() from @alloc_cursor, to @range_max; the
     /// last bucket it looked at left in @alloc_cursor.
-    fn bucket_alloc_early_from(&self, ca: &Dev, req: &mut AllocRequest, alloc_cursor: &mut u64)
+    fn bucket_alloc_early_from(&self, ca: &Dev, req: &mut AllocRequest, alloc_cursor: &mut u64,
+                               range_max: u64)
         -> Result<Option<OpenBucket>, BchError>
     {
         let fs = self.fs();
@@ -252,8 +256,13 @@ impl TransAttempt<'_, '_> {
             let b = p.offset;
             *alloc_cursor = b;
 
-            if p.inode != u64::from(ca.dev_idx) || b >= ca.mi.get().nbuckets {
+            if p.inode != u64::from(ca.dev_idx) || b >= range_max {
                 return Ok(None);
+            }
+
+            if ca.zoned_bucket_unwritable(b) {
+                iter.advance();
+                continue;
             }
 
             if req.btree_bitmap_mismatch(ca, b) {
@@ -294,12 +303,19 @@ impl TransAttempt<'_, '_> {
     fn bucket_alloc_freespace_from(&self, ca: &Dev, req: &mut AllocRequest, genbits: u64,
                                    start: u64, forwards: bool) -> Result<Option<OpenBucket>, BchError>
     {
+        let (range_min, range_max) = ca.alloc_bucket_range(req.data_type);
+        if range_min >= range_max {
+            return Ok(None);
+        }
         let dev = u64::from(ca.dev_idx);
-        let end = pos(dev, genbits | BUCKET_MASK);
-        let min = genbits | u64::from(ca.mi.get().first_bucket);
+        let end = pos(dev, genbits | (range_max - 1).min(BUCKET_MASK));
+        let min = genbits | range_min;
         let shift = ca.mi.get().btree_bitmap_shift;
 
-        let mut p = start;
+        let mut p = start.max(min);
+        if forwards && p > end.offset {
+            return Ok(None);
+        }
         if !forwards {
             if p == min {
                 return Ok(None);
@@ -314,6 +330,9 @@ impl TransAttempt<'_, '_> {
             if !forwards && p < min {
                 return Ok(None);
             }
+            if forwards && p > end.offset {
+                return Ok(None);
+            }
 
             iter.set_pos(pos(dev, p));
             let k = match forwards {
@@ -325,8 +344,20 @@ impl TransAttempt<'_, '_> {
             // forwards, trimmed: the free extent starts at @p at the earliest
             let cand = if forwards { k.k.start_offset() } else { p.min(k.k.p.offset - 1) };
             let b = cand & BUCKET_MASK;
+            if b < range_min || b >= range_max {
+                return Ok(None);
+            }
 
             req.counters.buckets_seen += 1;
+
+            if ca.zoned_bucket_unwritable(b) {
+                p = match forwards {
+                    true                 => cand + 1,
+                    false if cand == min => return Ok(None),
+                    false                => cand - 1,
+                };
+                continue;
+            }
 
             if req.btree_bitmap_mismatch(ca, b) {
                 req.counters.skipped_mi_btree_bitmap += 1;
@@ -368,24 +399,36 @@ impl TransAttempt<'_, '_> {
     fn bucket_alloc_freelist(&self, ca: &Dev, req: &mut AllocRequest)
         -> Result<Option<OpenBucket>, BchError>
     {
-        let first_bucket = u64::from(ca.mi.get().first_bucket);
+        let (range_min, range_max) = ca.alloc_bucket_range(req.data_type);
+        if range_min >= range_max {
+            return Ok(None);
+        }
         let cursor = &ca.alloc_cursor[req.btree_bitmap as usize];
-        let mut start = first_bucket.max(cursor.get());
+        let cur = cursor.get();
+        let cur_b = cur & BUCKET_MASK;
+        let mut start = if cur_b >= range_min && cur_b < range_max {
+            cur
+        } else {
+            range_min
+        };
 
         loop {
             for g in start >> FREESPACE_GENBITS_SHIFT..FREESPACE_GENBITS_NR {
                 let genbits = g << FREESPACE_GENBITS_SHIFT;
-                let from = start.max(genbits | first_bucket);
+                let from = start.max(genbits | range_min);
+                if (from & BUCKET_MASK) >= range_max {
+                    continue;
+                }
                 if let Some(ob) = self.bucket_alloc_freespace_from(ca, req, genbits, from, true)? {
                     cursor.set(genbits | ob.id().bucket());
                     return Ok(Some(ob));
                 }
             }
 
-            if start == first_bucket {
+            if start == range_min {
                 return Ok(None);
             }
-            start = first_bucket;
+            start = range_min;
         }
     }
 
@@ -516,9 +559,50 @@ impl TransAttempt<'_, '_> {
             if avail != 0 && waiting {
                 ca.alloc_wake();
             }
-            let ob = self.bucket_alloc_from(ca, req, freespace)
-                .and_then(|ob| ob.ok_or_else(|| fs.err(Errcode::no_buckets_found)));
-            break (ob, wake_counter_snapshot, avail);
+            match self.bucket_alloc_from(ca, req, freespace) {
+                Ok(Some(ob)) => break (Ok(ob), wake_counter_snapshot, avail),
+                Err(e) => break (Err(e), wake_counter_snapshot, avail),
+                Ok(None) => {
+                    // On zoned devices, avail may be > 0 due to free conventional
+                    // zones while all SWR zones are awaiting discard/CopyGC.
+                    if ca.is_zoned() {
+                        if req.usage.buckets[DataType::need_discard] != 0 {
+                            fs.do_discards_async();
+                        }
+                        if req.usage.buckets[DataType::need_gc_gens] != 0 {
+                            fs.gc_gens_async();
+                        }
+                        if ca.should_invalidate_buckets(&req.usage) != 0 {
+                            ca.do_invalidates();
+                        }
+                        space_coming = ca.space_coming(&req.usage, &fs.mark_lock().read());
+                        if space_coming {
+                            req.bits.set_space_coming(true);
+                            fs.time(TimeStat::blocked_allocate).track_event_change(true);
+
+                            let may_block = req.may_wait() &&
+                                !req.flags.contains(WriteFlags::alloc_nowait) &&
+                                !req.will_retry();
+                            let err = if !may_block {
+                                Errcode::freelist_empty
+                            } else if fs.alloc_should_bail(ca, req) {
+                                Errcode::bucket_alloc_no_progress
+                            } else if !waiting {
+                                if ca.discards_wanted(&req.usage) {
+                                    fs.discards_await();
+                                }
+                                req.block_on(fs, Blocked::Freelist);
+                                waiting = true;
+                                continue;
+                            } else {
+                                Errcode::bucket_alloc_blocked
+                            };
+                            break (Err(fs.err(err)), wake_counter_snapshot, avail);
+                        }
+                    }
+                    break (Err(fs.err(Errcode::no_buckets_found)), wake_counter_snapshot, avail);
+                }
+            }
         };
 
         match &ret {

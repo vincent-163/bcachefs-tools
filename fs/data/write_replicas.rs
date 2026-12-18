@@ -15,13 +15,18 @@ use crate::data::dev_bio::DevBio;
 use crate::data::nocow_locking::NocowKind;
 use crate::data::ptrs::Ptrs;
 use crate::data_structures::array_vec::ArrayVec;
+use crate::debug::trace::events;
 use crate::format::{DataType, BKEY_PTRS_MAX};
 use crate::fs::{Dev, Fs};
 use crate::locking::MemallocFlags;
+use crate::os::blkdev;
 use crate::os::kernel::WRITE;
+use core::sync::atomic::Ordering::Relaxed;
 use crate::sb::members::{BlockDev, DevIoRef, IoRefIdx, DevReadRefKind};
 use crate::os::bio::{BioBox, BioHead, BioOwner, BioRange, BioSet, Cloned, Data, HasBio, Remapped, SetAlloc, Submitted};
 use crate::os::workqueue::Queue;
+use crate::util::alloc::Vec;
+use crate::util::rcu::read_lock;
 use crate::util::task::{waiter, Resumable, Resume, ResumeAt};
 use cstruct_macros::args_stored_once;
 
@@ -42,6 +47,15 @@ fn key_devs(fs: &Fs, k: &BkeyI) -> ArrayVec<ExtentPtr, PTRS> {
 /// Failures past a key's pointers' worth aren't kept: a key's - a btree
 /// node's - can't have more, nor a cow pass's, whose devices are its open
 /// buckets'; a nocow pass's can, but it fails the whole write on any.
+#[derive(Clone, Copy)]
+pub struct AppendRemap {
+    pub key_start:      u16,
+    pub key_end:        u16,
+    pub dev:            u8,
+    pub planned_offset: u64,
+    pub actual_sector:  u64,
+}
+
 #[derive(Default)]
 pub struct ReplicaErrs {
     failed:        ArrayVec<(u8, c::blk_status_t), PTRS>,
@@ -70,12 +84,26 @@ impl ReplicaErrs {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AppendTrack {
+    planned_offset: u64,
+    sectors:        u32,
+    key_start:      u16,
+    key_end:        u16,
+}
+
+enum ReplicaTrack {
+    None,
+    Nocow { bucket: u64, unflushed: bool },
+    Zoned(AppendTrack),
+}
+
 /// A replica in flight, and what its end does besides its DevBio's: a nocow
-/// write's bucket to unlock, and whether it's to be flushed.
+/// write's bucket to unlock, or a zoned SWR write's completion tracking.
 struct Replica<'a> {
-    io:     Submitted<DevBio<Cloned<'a>>, waiter::Async, SetAlloc<DevBio>>,
-    dev:    u8,
-    nocow:  Option<(u64, bool)>,
+    io:    Submitted<DevBio<Cloned<'a>>, waiter::Async, SetAlloc<DevBio>>,
+    dev:   u8,
+    track: ReplicaTrack,
 }
 
 const IN_FLIGHT: usize = 2 * PTRS;
@@ -87,12 +115,13 @@ const IN_FLIGHT: usize = 2 * PTRS;
 /// takes the next only if the set has it now, and otherwise waits for those
 /// it holds first. So no two writes wait for each other's clones.
 pub(crate) struct InFlight<'a> {
-    fs:     &'a Fs,
+    fs:      &'a Fs,
     /* the set a device's clones are from, and their priority */
-    clones: fn(&Dev) -> &BioSet<DevBio>,
-    ioprio: u16,
-    bios:   ArrayVec<Replica<'a>, IN_FLIGHT>,
-    errs:   ReplicaErrs,
+    clones:  fn(&Dev) -> &BioSet<DevBio>,
+    ioprio:  u16,
+    bios:    ArrayVec<Replica<'a>, IN_FLIGHT>,
+    errs:    ReplicaErrs,
+    appends: Vec<AppendRemap>,
 }
 
 /// An io ref for each of a key's pointers, in order.
@@ -116,7 +145,7 @@ impl<'a> InFlight<'a> {
 
     /// Its clones from the set @clones picks, at @ioprio: a journal write's.
     pub fn with(fs: &'a Fs, clones: fn(&Dev) -> &BioSet<DevBio>, ioprio: u16) -> Self {
-        InFlight { fs, clones, ioprio, bios: ArrayVec::new(), errs: ReplicaErrs::default() }
+        InFlight { fs, clones, ioprio, bios: ArrayVec::new(), errs: ReplicaErrs::default(), appends: Vec::new() }
     }
 
     /// @range of the bio @src is the head of - @k's data, with @opf - written
@@ -125,6 +154,14 @@ impl<'a> InFlight<'a> {
     /// may follow.
     pub async fn submit<R: IoRefIdx>(&mut self, src: &mut BioHead, range: BioRange<'a>, opf: u32, ty: DataType,
                                      k: &BkeyI, refs: Refs<R>, at: Resume<'_>)
+    where
+        DevIoRef<R>: Into<BlockDev>,
+    {
+        self.submit_tracked(src, range, opf, ty, k, refs, None, at).await;
+    }
+
+    pub async fn submit_tracked<R: IoRefIdx>(&mut self, src: &mut BioHead, range: BioRange<'a>, opf: u32, ty: DataType,
+                                             k: &BkeyI, refs: Refs<R>, key_range: Option<(usize, usize)>, at: Resume<'_>)
     where
         DevIoRef<R>: Into<BlockDev>,
     {
@@ -141,6 +178,7 @@ impl<'a> InFlight<'a> {
         };
         let fua = opf & c::REQ_FUA != 0;
         let waiter = waiter::Async::current().await;
+        let sectors = range.len() >> 9;
 
         for ptr in &devs {
             let ca = match &mut given {
@@ -151,8 +189,9 @@ impl<'a> InFlight<'a> {
                 self.errs.fail(ptr.dev(), BLK_STS_REMOVED);
                 continue;
             };
-            ca.io_done_add(WRITE, ty, (range.len() >> 9).into());
-            let nocow = nocow.then(|| (ca.ptr_bucket(ptr), !fua));
+            ca.io_done_add(WRITE, ty, sectors.into());
+            let bucket = ca.ptr_bucket(ptr);
+            let nocow = nocow.then(|| (bucket, !fua));
             if !matches!(ty, DataType::btree | DataType::journal) && fs.opts().no_data_io.get() {
                 if let Some((bucket, _)) = nocow {
                     fs.nocow_locks.unlock_bucket(pos(ptr.dev().into(), bucket), NocowKind::Update);
@@ -160,18 +199,45 @@ impl<'a> InFlight<'a> {
                 continue;
             }
 
+            let mut bio_opf = opf;
+            let mut submit_sector = ptr.offset();
+            let track = if let Some((bucket, unflushed)) = nocow {
+                ReplicaTrack::Nocow { bucket, unflushed }
+            } else if !matches!(ty, DataType::btree | DataType::journal) && ca.is_swr_bucket(bucket) {
+                if let Some(ob) = fs.open_bucket(ptr.dev().into(), bucket) {
+                    ob.zoned_io_submitted.store(true, Relaxed);
+                }
+                let use_append = key_range.is_some() && blkdev::max_zone_append_sectors(ca.bdev()) != 0;
+                let (ks, ke) = if use_append {
+                    let op_mask = (1u32 << c::REQ_OP_BITS) - 1;
+                    bio_opf = (opf & !op_mask) | c::req_op_REQ_OP_ZONE_APPEND;
+                    submit_sector = ca.bucket_to_sector(bucket);
+                    key_range.unwrap()
+                } else {
+                    (0, 0)
+                };
+                ReplicaTrack::Zoned(AppendTrack {
+                    planned_offset: ptr.offset(),
+                    sectors,
+                    key_start: ks as u16,
+                    key_end: ke as u16,
+                })
+            } else {
+                ReplicaTrack::None
+            };
+
             if self.bios.is_full() {
                 self.drain(at).await;
             }
-            let n = self.clone_of(&ca, src, range, opf);
+            let n = self.clone_of(&ca, src, range, bio_opf);
             let n = match n {
                 Some(n) => n,
                 None => {
                     self.drain(at).await;
-                    self.clone_of(&ca, src, range, opf).expect("a replica's clone, waited for with none held")
+                    self.clone_of(&ca, src, range, bio_opf).expect("a replica's clone, waited for with none held")
                 }
             };
-            self.bios.push(Replica { io: n.submit_owned(ca.into(), ptr.offset(), waiter), dev: ptr.dev(), nocow });
+            self.bios.push(Replica { io: n.submit_owned(ca.into(), submit_sector, waiter), dev: ptr.dev(), track });
         }
     }
 
@@ -193,13 +259,38 @@ impl<'a> InFlight<'a> {
 
     /// Every replica in flight done, and its end: resumed @at.
     async fn drain(&mut self, at: Resume<'_>) {
-        let Self { fs, bios, errs, .. } = self;
+        let Self { fs, bios, errs, appends, .. } = self;
         for r in bios.drain(..) {
             let b = r.io.resume_on(at).await;
-            if let Some((dev, status)) = DevBio::finish(b) {
+            let (actual_sector, err) = DevBio::finish_sector(b);
+            if let Some((dev, status)) = err {
+                if matches!(r.track, ReplicaTrack::Zoned(_)) {
+                    fs.event_inc(events::zoned_io_error);
+                }
                 errs.fail(dev, status);
+            } else if let ReplicaTrack::Zoned(track) = r.track {
+                let bucket = {
+                    let rcu = read_lock();
+                    fs.dev_rcu(r.dev.into(), &rcu).map(|ca| ca.sector_to_bucket(track.planned_offset))
+                };
+                if let Some(bucket) = bucket {
+                    if let Some(ob) = fs.open_bucket(r.dev.into(), bucket) {
+                        ob.zoned_sectors_written.fetch_add(track.sectors, Relaxed);
+                    }
+                }
+                if track.key_end > track.key_start {
+                    fs.event_inc(events::zoned_zone_append);
+                    fs.event_add(events::zoned_zone_append_sectors, u64::from(track.sectors));
+                    let _ = appends.push(AppendRemap {
+                        key_start: track.key_start,
+                        key_end: track.key_end,
+                        dev: r.dev,
+                        planned_offset: track.planned_offset,
+                        actual_sector,
+                    });
+                }
             }
-            if let Some((bucket, unflushed)) = r.nocow {
+            if let ReplicaTrack::Nocow { bucket, unflushed } = r.track {
                 fs.nocow_locks.unlock_bucket(pos(r.dev.into(), bucket), NocowKind::Update);
                 if unflushed {
                     errs.unflushed.set(r.dev.into(), true);
@@ -212,6 +303,12 @@ impl<'a> InFlight<'a> {
     pub async fn wait(mut self, at: Resume<'_>) -> ReplicaErrs {
         self.drain(at).await;
         self.errs
+    }
+
+    /// Every replica done, resumed @at, plus any ZONE_APPEND sector remaps.
+    pub async fn wait_with_appends(mut self, at: Resume<'_>) -> (ReplicaErrs, Vec<AppendRemap>) {
+        self.drain(at).await;
+        (self.errs, self.appends)
     }
 }
 

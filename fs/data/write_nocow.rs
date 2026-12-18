@@ -42,6 +42,13 @@ fn extent_is_writeable(fs: &Fs, op: &WriteArgs, k: BkeySC<'_>) -> bool {
     }
 
     let rcu = read_lock();
+    for p in e.ptrs_decoded(fs) {
+        if fs.dev_rcu(p.ptr.dev().into(), &rcu)
+            .is_some_and(|ca| ca.is_swr_bucket(ca.ptr_bucket(&p.ptr)))
+        {
+            return false;
+        }
+    }
     let replicas: u32 = e.ptrs_decoded(fs)
         .filter(|p| !p.ptr.cached())
         .map(|p| fs.dev_durability(p.ptr.dev().into(), &rcu))

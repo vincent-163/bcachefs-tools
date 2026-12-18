@@ -222,12 +222,82 @@ impl Fs {
         stranded * factor > self.usage_read_short().free
     }
 
+    fn zoned_max_writepoints(&self) -> Option<u32> {
+        let rcu = read_lock();
+        let mut cap: Option<u32> = None;
+        for ca in self.rw_devs_rcu(&rcu) {
+            if let Some(z) = ca.zoned() {
+                if z.effective_max_open != 0 {
+                    let dev_cap = z.effective_max_open.saturating_sub(2).max(1);
+                    cap = Some(cap.map_or(dev_cap, |c| c.min(dev_cap)));
+                }
+            }
+        }
+        cap
+    }
+
+    /// Evict an idle SWR open bucket from another WritePoint when a zoned
+    /// device hits its hardware max_open_zones limit. Uses try_lock() to
+    /// avoid any lock-ordering inversion with callers holding a WritePoint.
+    pub(crate) fn zoned_reclaim_open_zone(&self, skip_wp: Option<&WritePoint>) -> bool {
+        let try_evict_wp = |wp: &WritePoint| -> bool {
+            if skip_wp.is_some_and(|s| core::ptr::eq(s, wp)) {
+                return false;
+            }
+            let Some(mut g) = wp.alloc.lock.try_lock() else {
+                return false;
+            };
+            let evicted: OpenBuckets = g.ptrs.extract_if(.., |i| {
+                let ob = i.get(self);
+                ob.ca().is_swr_bucket(ob.id().bucket())
+            }).collect();
+            if evicted.is_empty() {
+                return false;
+            }
+            g.sectors_free = 0;
+            drop(g);
+            evicted.into_iter().for_each(|i| i.put(self));
+            true
+        };
+
+        let a = &self.allocator;
+        if try_evict_wp(&a.reconcile_write_point) || try_evict_wp(&self.copygc.write_point) {
+            return true;
+        }
+
+        let nr = a.write_points_hash_lock.write_points_nr.get() as usize;
+        // Prefer the least-recently-used hashed write point holding an SWR bucket
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, wp) in a.write_points[..nr].iter().enumerate() {
+            if skip_wp.is_some_and(|s| core::ptr::eq(s, wp)) {
+                continue;
+            }
+            let ts = wp.alloc.lock.last_used.get();
+            if best.is_none_or(|(_, bts)| ts < bts) {
+                best = Some((idx, ts));
+            }
+        }
+        if let Some((idx, _)) = best {
+            if try_evict_wp(&a.write_points[idx]) {
+                return true;
+            }
+        }
+        for wp in &a.write_points[..nr] {
+            if try_evict_wp(wp) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// One more write point in use - its last specifier, which nothing may
     /// name any more, into the hash - if there's room for one.
     fn try_increase_writepoints(&self, g: &mut HashGuard<'_>) -> bool {
         let a = &self.allocator;
         let nr = a.write_points_hash_lock.write_points_nr.get();
-        if nr as usize == a.write_points.len() || self.too_many_writepoints(32) {
+        if nr as usize == a.write_points.len() ||
+           self.too_many_writepoints(32) ||
+           self.zoned_max_writepoints().is_some_and(|cap| nr >= cap) {
             return false;
         }
 
@@ -248,7 +318,7 @@ impl Fs {
             if nr < old_nr {
                 return true;
             }
-            if nr == 1 || !self.too_many_writepoints(8) {
+            if nr == 1 || (!self.too_many_writepoints(8) && !self.zoned_max_writepoints().is_some_and(|cap| nr > cap)) {
                 return false;
             }
 
@@ -345,6 +415,7 @@ impl Fs {
 
         self.open_buckets_partial_stop(ca, ec);
         stripe_heads_stop(self, ca);
+        crate::init::zoned::zoned_close_flush(self, ca);
     }
 }
 

@@ -240,8 +240,10 @@ use crate::format::{__uuid_t, BKEY_PTRS_MAX, DataType, MemberInitialized, Member
     MetadataVersion, Sb, SbCompat, SbFeatures, SbFieldTypes, SbLayout};
 use crate::fs::{Fs, FsFlag, StateLock, StateLockWrite};
 use crate::init::error::io_error_work;
+use crate::alloc::foreground::OpenBucketIdx;
+use crate::init::zoned::{self, DevZonedSlot, zoned_close_work};
 use crate::journal::buckets::{self, JournalDevice};
-use crate::locking::{Guard as _, Locked, LockedBy, MemallocFlags, Mutex};
+use crate::locking::{Guard as _, Locked, LockedBy, MemallocFlags, Mutex, SpinLockIrq};
 use crate::opts::OptsGiven;
 use crate::os::bio::{Bio, BioBox, BioSet, BioSubmit, IO_ALIGN};
 use crate::os::blkdev::{self, BdevFile, BlockDevice};
@@ -454,6 +456,15 @@ pub struct Dev {
 
     /// The bios of writes' replicas on it: write_replicas.rs's
     pub(crate) write_clones: Late<BioSet<DevBio>, StateLock>,
+
+    /// Zoned Block Device (HM-SMR / ZNS) runtime state, if this device is zoned.
+    pub zoned: Late<DevZonedSlot, StateLock>,
+    #[pin]
+    pub(crate) zoned_close_work:
+        ReffedWork<zoned_close_work, (crate::field!(io_ref_write), crate::field!(fs->writes))>,
+    #[pin]
+    #[init(new_lock!(None))]
+    pub(crate) zoned_close_head: Locked<SpinLockIrq, Option<OpenBucketIdx>>,
 
     #[pin]
     pub(crate) io_error_work: ReffedWork<io_error_work, crate::field!(ref_outer)>,
@@ -990,6 +1001,10 @@ fn attach_bdev(state: &StateLockWrite<'_>, ca: &Dev, sb: &mut SbHandle, err: &mu
     ca.journal_init(state)?;
     /* a write waits for one only with none held: the reserve's for progress */
     ca.write_clones.init(state, || BioSet::new(4)).map_err(|_| fs.err(Errcode::ENOMEM_dev_write_clones_init))?;
+    let dz = zoned::dev_zoned_init(fs, ca, sb.bdev(), sb.sb(), err)?;
+    if let Some(dz) = dz {
+        ca.zoned.init(state, || Ok::<_, BchError>(DevZonedSlot(Some(dz))))?;
+    }
 
     let mut name = Printbuf::new();
     sb.bdev().to_text(&mut name);
@@ -1073,6 +1088,9 @@ impl StateLockWrite<'_> {
          * drain's among them - are in its cache, and once its write refs stop
          * no journal write flushes it again: flush it here.
          */
+        if ca.is_zoned() {
+            fs.open_buckets_stop(Some(ca), false);
+        }
         if ca.flags.swap(DevFlag::unflushed_writes, false) &&
            let Err(e) = dev_flush(fs, ca) {
             fs.log().err(message!("error flushing {ca} going read-only: {e}\n  \

@@ -246,6 +246,11 @@ nest! {
         /* the data type its device's nr_open counts it under */
         pub counted: Volatile<DataType>,
         pub flags: EnumSet<OpenBucketFlag, AtomicU8>,
+        /* Zoned SWR tracking & intrusive async-close queue link */
+        pub zoned_io_submitted: core::sync::atomic::AtomicBool,
+        pub zoned_sectors_written: core::sync::atomic::AtomicU32,
+        pub zoned_close_next: Volatile<Option<OpenBucketIdx>>,
+        pub zoned_close_action: Volatile<u8>,
     }
 }
 
@@ -534,7 +539,7 @@ impl OpenBucketRef {
         ExtentPtr::new()
             .with_generation(id.generation())
             .with_dev(id.dev())
-            .with_offset(ca.bucket_to_sector(id.bucket()) + u64::from(ca.mi.get().bucket_size) -
+            .with_offset(ca.bucket_to_sector(id.bucket()) + u64::from(ca.zoned_bucket_cap(id.bucket())) -
                          u64::from(self.sectors_free.get()))
     }
 }
@@ -805,6 +810,39 @@ impl Fs {
             return Ok(None);
         }
 
+        // Enforce hardware max_open_zones / max_active_zones budget for SWR zones
+        let is_swr = ca.is_swr_bucket(bucket);
+        if is_swr && let Some(z) = ca.zoned() {
+            if z.effective_max_open != 0 {
+                let limit = if req.watermark >= Watermark::copygc || z.effective_max_open <= 1 {
+                    z.effective_max_open
+                } else {
+                    z.effective_max_open - 1
+                };
+                if z.open_zones.load(core::sync::atomic::Ordering::Acquire) >= limit {
+                    // Evict an idle partial SWR bucket on this device (if any) to free a slot
+                    let evict_idx = a.partial(&g).enumerate()
+                        .find(|(_, ob)| ob.id().dev() == dev && ca.is_swr_bucket(ob.id().bucket()))
+                        .map(|(i, _)| i);
+                    let evicted = evict_idx.map(|i| self.open_buckets_partial_take(&mut g, i));
+                    let blocked = req.block_on(self, Blocked::OpenBuckets);
+                    drop(g);
+                    drop(evicted);
+                    if z.open_zones.load(core::sync::atomic::Ordering::Acquire) < limit {
+                        self.allocator.open_buckets_events.wake();
+                    }
+                    self.event_inc(crate::debug::trace::events::zoned_open_zone_wait);
+                    return Err(self.err(match blocked {
+                        true  => Errcode::open_bucket_alloc_blocked,
+                        false => Errcode::open_buckets_empty,
+                    }));
+                }
+                z.open_zones.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            } else {
+                z.open_zones.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            }
+        }
+
         // a slot off the freelist, with its first pin
         let (free, nr) = g.parts();
         let ob = a.slot(free.open_buckets_freelist.expect("a free open bucket"));
@@ -812,9 +850,13 @@ impl Fs {
         *nr.open_buckets_nr_free.place() -= 1;
         ob.pin.store(1, Relaxed);
         ob.data_type.set(0);
+        ob.zoned_io_submitted.store(false, Relaxed);
+        ob.zoned_sectors_written.store(0, Relaxed);
+        ob.zoned_close_next.set(None);
+        ob.zoned_close_action.set(0);
         {
             let mut l = ob.lock.lock();
-            ob.sectors_free.set(ca.mi.get().bucket_size.into());
+            ob.sectors_free.set(ca.zoned_bucket_cap(bucket));
             ob.counted.set(DataType::free);
             ca.nr_open[DataType::free].fetch_add(1, Relaxed);
             l.published().id.set(OpenBucketId::new()
@@ -841,6 +883,7 @@ impl Fs {
 
         let o: &OpenBucketSlot = ob;
         let ca = ob.ca();
+        let bucket = o.id().bucket();
         let counted = {
             let mut l = o.lock.lock();
             l.published().id.set(o.id().with_valid(false));
@@ -852,9 +895,44 @@ impl Fs {
 
         let fast = o.flags.swap(OpenBucketFlag::DO_DISCARDS_FAST, false);
         if fast {
-            fast_discard_bucket_add(ca, ob.id().bucket());
+            fast_discard_bucket_add(ca, bucket);
         }
 
+        // For SWR zones, finish partially written zones or reset uncommitted zones
+        // asynchronously while keeping the bucket in open_buckets_hash so nothing
+        // can reallocate or discard it before the zone command completes.
+        if ca.is_swr_bucket(bucket) {
+            let io_submitted = o.zoned_io_submitted.load(Relaxed);
+            let written = o.zoned_sectors_written.load(Relaxed);
+            let zone_cap = ca.zoned_bucket_cap(bucket);
+            let action = if !io_submitted {
+                None
+            } else if counted == DataType::free {
+                Some(crate::init::zoned::ZoneCloseAction::Reset)
+            } else if written < zone_cap {
+                Some(crate::init::zoned::ZoneCloseAction::Finish)
+            } else {
+                None
+            };
+
+            if let Some(action) = action {
+                if ca.zoned_enqueue_close(o, action) {
+                    return;
+                }
+            }
+            ca.zoned_open_zone_put();
+        }
+
+        self.open_bucket_close_complete_inner(o, counted, fast);
+    }
+
+    pub(crate) fn open_bucket_close_complete(&self, idx: OpenBucketIdx) {
+        let o = self.allocator.slot(idx);
+        let counted = o.counted.get();
+        self.open_bucket_close_complete_inner(o, counted, false);
+    }
+
+    fn open_bucket_close_complete_inner(&self, o: &OpenBucketSlot, counted: DataType, fast: bool) {
         {
             let a = &self.allocator;
             let mut g = a.freelist_lock.lock();

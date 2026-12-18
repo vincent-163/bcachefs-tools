@@ -85,7 +85,8 @@ impl Dev {
     /// discard_free_target(): where the journal rewind buffer holds none of
     /// them back (calculate_discard_sectors_to_release()).
     pub fn discards_wanted(&self, usage: &DevUsage) -> bool {
-        self.discardable(usage) != 0 && usage.buckets[DataType::free] < self.discard_free_target()
+        self.discardable(usage) != 0 &&
+            (self.is_zoned() || usage.buckets[DataType::free] < self.discard_free_target())
     }
 
     /// How many buckets it should invalidate: what it's short of a 32nd of

@@ -115,7 +115,13 @@ fn opt_hook_pre_set(fs: &Fs, ca: Option<&Dev>, inum: u64, v: OptValue, change: b
         OptValue::compression(c) | OptValue::background_compression(c) => {
             compress::check_set_has_compressed_data(fs, c.type_())?;
         }
-        OptValue::erasure_code(true) => fs.check_set_feature(SbFeature::ec),
+        OptValue::erasure_code(true) => {
+            if fs.feature(SbFeature::zoned) {
+                fs.log().err(crate::message!("erasure coding is not supported with zoned/HM-SMR devices"));
+                return Err(BchError::from(crate::util::errno::Errno::EINVAL));
+            }
+            fs.check_set_feature(SbFeature::ec);
+        }
         OptValue::rotational(rotational) => {
             // Offline: there's no post hook, and nothing to race with
             if let Some(ca) = ca {

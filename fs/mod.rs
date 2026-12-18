@@ -217,6 +217,7 @@ pub mod init {
     pub mod recovery;
     pub mod registry;
     pub mod rw;
+    pub mod zoned;
 }
 pub mod journal;
 pub mod sb;

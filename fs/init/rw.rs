@@ -83,6 +83,10 @@ impl Fs {
             buckets::drop_retired_going_ro(self);
         }
 
+        // Close and finish any partially-written SWR zones while write IO refs
+        // are still live, before stopping the journal and write refs.
+        self.open_buckets_stop(None, false);
+
         self.log().verbose(message!(
             "flushing journal and stopping allocators complete, journal seq {}",
             self.journal_cur_seq()));

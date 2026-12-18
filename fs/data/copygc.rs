@@ -265,9 +265,20 @@ pub(crate) fn dev_wait_amount(ca: &Dev, mark: &impl MarkHeld) -> (i64, bool) {
     let leaving = accounting::read_locked(fs, mark, accounting::DevLeaving { dev: ca.dev_idx.into() }).sectors.0.max(0);
 
     let bucket_size = u64::from(ca.mi.get().bucket_size);
-    let free = usage.buckets[DataType::free]
+    let (free_buckets, cap_buckets) = if let Some(z) = ca.zoned() {
+        let conv = u64::from(z.nr_conv_zones);
+        let conv_used = usage.buckets[DataType::sb]
+            .saturating_add(usage.buckets[DataType::journal])
+            .saturating_add(usage.buckets[DataType::btree]);
+        let conv_free = conv.saturating_sub(conv_used);
+        (usage.buckets[DataType::free].saturating_sub(conv_free),
+         ca.mi.get().nbuckets.saturating_sub(conv))
+    } else {
+        (usage.buckets[DataType::free], ca.mi.get().nbuckets)
+    };
+    let free = free_buckets
         .wrapping_mul(bucket_size).wrapping_add(leaving as u64) as i64;
-    let capacity = ca.mi.get().nbuckets.wrapping_mul(bucket_size) as i64;
+    let capacity = cap_buckets.wrapping_mul(bucket_size) as i64;
 
     let low_on_space = free.wrapping_mul(100) <= capacity.wrapping_mul(EC_REUSE_FREE_THRESHOLD_PCT);
 

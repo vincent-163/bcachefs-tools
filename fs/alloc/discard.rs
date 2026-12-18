@@ -169,8 +169,10 @@ pub(crate) struct DiscardRelease {
 /// in c->discards.in_flight, released when it's dropped, and its device's
 /// write io ref.
 pub struct Discard {
-    ca:         DevIoRef<DevWriteRefKind>,
-    dev_bucket: u64,
+    ca:            DevIoRef<DevWriteRefKind>,
+    dev_bucket:    u64,
+    is_zone_reset: bool,
+    status:        Result<(), BlkStatus>,
 }
 
 /// A worker's discards: those in flight, and those done, to reap.
@@ -370,7 +372,7 @@ impl Dev {
 impl Discard {
     /// @bucket claimed for a discard by @ca, and a slot on it - unless one's
     /// in flight for it, or @ca has as many as it may.
-    fn claim(ca: DevIoRef<DevWriteRefKind>, bucket: Bpos, fastpath: bool) -> Result<Self, NotAdded> {
+    fn claim(ca: DevIoRef<DevWriteRefKind>, bucket: Bpos, fastpath: bool, is_zone_reset: bool) -> Result<Self, NotAdded> {
         let fs = ca.fs();
         let dev_bucket = bucket_to_u64(bucket);
         let mut claimed = fs.discards.in_flight.lock();
@@ -386,7 +388,7 @@ impl Discard {
             return Err(NotAdded::Full(fs.err(Errcode::ENOMEM_discard_claim)));
         }
         drop(claimed);
-        Ok(Discard { ca, dev_bucket })
+        Ok(Discard { ca, dev_bucket, is_zone_reset, status: Ok(()) })
     }
 }
 
@@ -397,8 +399,9 @@ impl Drop for Discard {
 }
 
 impl Gathered<Vec<Discard>> for DiscardBio {
-    fn done(self: Pin<&mut Self>, _: Result<(), BlkStatus>) -> Discard {
-        let d = self.project().discard.take().expect("a discard bio, with its discard");
+    fn done(self: Pin<&mut Self>, status: Result<(), BlkStatus>) -> Discard {
+        let mut d = self.project().discard.take().expect("a discard bio, with its discard");
+        d.status = status;
         // while its io ref is ours: once put, it may be reaped
         d.ca.discard_slot_put();
         d
@@ -410,11 +413,12 @@ impl Discard {
     fn submit(self, fs: &Fs, done: GatherRef<'_, Vec<Discard>, waiter::Sync>) {
         let ca = &self.ca;
         let sector = ca.bucket_to_sector(u64_to_bucket(self.dev_bucket).offset);
-        let size = u32::from(ca.mi.get().bucket_size) << 9;
+        let opf = if self.is_zone_reset { c::req_op_REQ_OP_ZONE_RESET } else { c::req_op_REQ_OP_DISCARD };
+        let size = if self.is_zone_reset { 0 } else { ca.mi.get().bucket_size << 9 };
         // as C's GFP_NOIO: what this waits on mustn't be our own IO
         let _noio = MemallocFlags::noio();
         let mut bio = fs.discards.bioset
-            .alloc::<BchError, _>(0, c::req_op_REQ_OP_DISCARD, |b| pin_init!(DiscardBio {
+            .alloc::<BchError, _>(0, opf, |b| pin_init!(DiscardBio {
                 discard: None,
                 bio      <- b.init::<BchError, _>(),
             }? BchError))
@@ -496,14 +500,19 @@ impl<'a> Worker<'a> {
             return Ok(());
         };
 
-        if !discard_opt_enabled(fs, &ca) ||
-           blkdev::max_discard_sectors(ca.bdev()) == 0 ||
-           fs.opts.nochanges.get() {
+        let is_swr = ca.is_swr_bucket(bucket.offset);
+        if is_swr {
+            if fs.opts.nochanges.get() || ca.zoned_bucket_unwritable(bucket.offset) {
+                return Ok(());
+            }
+        } else if !discard_opt_enabled(fs, &ca) ||
+                  blkdev::max_discard_sectors(ca.bdev()) == 0 ||
+                  fs.opts.nochanges.get() {
             return self.mark_free_key(t, &iter, a);
         }
 
         let issued = match self.g.try_get() {
-            Ok(r) => Discard::claim(ca, bucket, self.fastpath).map(|d| (r, d)),
+            Ok(r) => Discard::claim(ca, bucket, self.fastpath, is_swr).map(|d| (r, d)),
             Err(_) => Err(NotAdded::Full(fs.err(Errcode::ENOMEM_discard_scope))),
         };
         match issued {
@@ -558,9 +567,23 @@ impl<'a> Worker<'a> {
     /// Mark free the buckets of @done's discards - each one's claim and io ref
     /// dropped once its bucket's marked.
     fn mark_free(&self, trans: &BtreeTrans<'_>, done: impl IntoIterator<Item = Discard>) -> Result<(), BchError> {
+        let fs = trans.fs();
         let mut ret = Ok(());
         for d in done {
             let bucket = u64_to_bucket(d.dev_bucket);
+            let zone_idx = bucket.offset;
+            if d.is_zone_reset {
+                if let Err(st) = d.status {
+                    fs.event_inc(events::zoned_io_error);
+                    fs.log().err(crate::message!(
+                        "zoned: REQ_OP_ZONE_RESET failed on dev {} zone {} (status {:?}); keeping need_discard",
+                        &*d.ca, zone_idx, st));
+                    continue;
+                }
+                fs.event_inc_trace(events::zoned_zone_reset, |out| {
+                    prt!(out, "dev {} zone {}", &*d.ca, zone_idx);
+                });
+            }
             ret = trans.lockrestart_do(|t| {
                 let mut iter = BtreeIter::new(t, Btree::alloc, bucket,
                                               BtreeIterFlags::CACHED | BtreeIterFlags::INTENT);

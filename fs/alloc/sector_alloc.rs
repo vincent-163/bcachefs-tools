@@ -218,13 +218,15 @@ impl<'f> TransAttempt<'_, 'f> {
         let block_sectors = (fs.block_bytes() >> 9) as u32;
         wp.sectors_free = wp.ptrs.iter().map(|i| i.get(fs)).map(|ob| {
             let ca = ob.ca();
+            let b = ob.id().bucket();
             let free = ob.sectors_free.get();
-            let offset = ca.bucket_to_sector(ob.id().bucket()) + u64::from(ca.mi.get().bucket_size) - u64::from(free);
+            let offset = ca.bucket_to_sector(b) + u64::from(ca.zoned_bucket_cap(b)) - u64::from(free);
             let align = (offset.next_multiple_of(block_sectors.into()) - offset) as u32;
 
             let free = free.saturating_sub(align);
             ob.sectors_free.set(free);
-            free
+            let max_append = ca.zoned_max_append_sectors(b);
+            if max_append != 0 { free.min(max_append) } else { free }
         }).min().unwrap_or(u32::MAX);
         wp.prev_sectors_free = wp.sectors_free;
         wp.sectors_free -= wp.sectors_free % block_sectors;
@@ -273,6 +275,12 @@ impl<'f> TransAttempt<'_, 'f> {
                     }
                     g.ptrs = req.ptrs.take();
                     drop(g);
+
+                    let open_blocked = e.matches(Errcode::open_bucket_alloc_blocked) ||
+                        e.matches(Errcode::open_buckets_empty);
+                    if open_blocked {
+                        fs.zoned_reclaim_open_zone(req.wp);
+                    }
 
                     let blocked = e.matches(Errcode::bucket_alloc_blocked);
                     if !(blocked || e.matches(Errcode::freelist_empty)) ||

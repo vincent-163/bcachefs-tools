@@ -1384,7 +1384,7 @@ async fn write_batch<'f>(fs: &'f Fs, op: &WriteArgs, st: &mut WriteState, batch:
 {
     // the split of @bio, and what's in flight borrowing it, gone before its
     // position's set
-    let (end, errs, pos) = {
+    let (end, errs, appends, pos) = {
         let mut owned: Owned = [const { None }; BKEY_PTRS_MAX as usize];
         let mut owned = owned.iter_mut();
         let (src, mut data) = bio.split();
@@ -1414,8 +1414,10 @@ async fn write_batch<'f>(fs: &'f Fs, op: &WriteArgs, st: &mut WriteState, batch:
                 }
             };
             // its first key: where its pointers point is where the extent's data starts
+            let new_nr_keys = batch.keys.iter().count();
             let k = batch.keys.iter().nth(nr_keys).expect("an extent with no key");
-            io.submit::<DevWriteRefKind>(src, range, opf, DataType::user, k, Refs::Get, at).await;
+            io.submit_tracked::<DevWriteRefKind>(src, range, opf, DataType::user, k, Refs::Get,
+                                                 Some((nr_keys, new_nr_keys)), at).await;
 
             if let Some(ret) = end {
                 break BatchEnd::Last(ret);
@@ -1427,17 +1429,41 @@ async fn write_batch<'f>(fs: &'f Fs, op: &WriteArgs, st: &mut WriteState, batch:
         };
 
         /* failed before finding a write point: nothing submitted, nothing to wait for */
-        let errs = match batch.wp {
+        let (errs, appends) = match batch.wp {
             Some(wp) => {
                 st.in_caller = false;
-                io.wait(Resume::single_thread_queue(wp.index_updates())).await
+                io.wait_with_appends(Resume::single_thread_queue(wp.index_updates())).await
             }
-            None => ReplicaErrs::default(),
+            None => (ReplicaErrs::default(), crate::util::alloc::Vec::new()),
         };
-        (end, errs, data.pos())
+        (end, errs, appends, data.pos())
     };
+    if !appends.is_empty() {
+        remap_zone_appends(fs, &mut batch.keys, &appends);
+    }
     bio.set_iter(pos);
     (end, errs)
+}
+
+#[inline(never)]
+fn remap_zone_appends(fs: &Fs, keys: &mut WriteKeys, appends: &[crate::data::write_replicas::AppendRemap]) {
+    use crate::btree::bkey::BkeyS;
+    use crate::data::ptrs::BkeyVPtrsEdit;
+    for remap in appends {
+        for k in keys.iter_mut()
+            .skip(usize::from(remap.key_start))
+            .take(usize::from(remap.key_end.saturating_sub(remap.key_start)))
+        {
+            if let Some(mut ptrs) = BkeyS::from(k).arm::<Ptrs>() {
+                for ptr in ptrs.ptrs_mut(fs) {
+                    if ptr.dev() == remap.dev {
+                        let delta = ptr.offset().wrapping_sub(remap.planned_offset);
+                        ptr.set_offset(remap.actual_sector + delta);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// @data_len of @data written into a key, inline, on @keys, at @st's position
