@@ -463,6 +463,7 @@ const DEV: &[Attr<Dev, BchError>] = &[
     Attr::ro(c"alloc_debug",            |ca, out| ca.alloc_debug_to_text(out)),
     Attr::ro(c"open_buckets",           |ca, out| ca.fs().open_buckets_to_text(out, Some(ca))),
     Attr::ro(c"discards",               |ca, out| ca.fast_discards_to_text(out)),
+    Attr::ro(c"zoned_info",             |ca, out| ca.zoned_info_to_text(out)),
 
 ];
 

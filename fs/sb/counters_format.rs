@@ -315,6 +315,24 @@ pub enum PersistentCounter {
     #[stable(94)] #[flags(counter)] accounting_key_to_wb_slowpath,
     /// Errors thrown
     #[stable(93)] #[flags(counter)] error_throw,
+    /// Zoned: zone append writes completed
+    #[stable(147)] #[flags(counter)] zoned_zone_append,
+    /// Zoned: sectors written via zone append
+    #[stable(148)] #[flags(sectors)] zoned_zone_append_sectors,
+    /// Zoned: zone reset operations completed
+    #[stable(149)] #[flags(counter)] zoned_zone_reset,
+    /// Zoned: zone finish operations completed
+    #[stable(150)] #[flags(counter)] zoned_zone_finish,
+    /// Zoned: allocator waits on max_open_zones / max_active_zones limit
+    #[stable(151)] #[flags(counter)] zoned_open_zone_wait,
+    /// Zoned: zones reset during mount recovery
+    #[stable(152)] #[flags(counter)] zoned_recovery_reset,
+    /// Zoned: partial zones finished during mount recovery
+    #[stable(153)] #[flags(counter)] zoned_recovery_finish,
+    /// Zoned: write pointer mismatches detected against alloc btree
+    #[stable(154)] #[flags(counter)] zoned_wp_mismatch,
+    /// Zoned: zone management or append I/O errors
+    #[stable(155)] #[flags(counter)] zoned_io_error,
 }
 
 impl PersistentCounter {

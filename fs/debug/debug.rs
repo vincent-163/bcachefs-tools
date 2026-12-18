@@ -515,6 +515,7 @@ pub fn debug_init(fs: &Fs) {
     dir.file::<FsckDamagedPaths>(c"fsck_damaged_paths");
     dir.file::<WritePoints>(c"write_points");
     dir.file::<NewStripes>(c"new_stripes");
+    dir.file::<crate::init::zoned::ZonedZones>(c"zones");
 
     async_objs::debugfs_init(fs, dir);
 

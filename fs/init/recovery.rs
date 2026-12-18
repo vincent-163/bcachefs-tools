@@ -955,6 +955,8 @@ fn recovery(fs: &Fs) -> Result<(), BchError> {
     fs.flags.set(Flag::may_go_rw, true);
     fs.flags.set(Flag::in_fsck, false);
 
+    crate::init::zoned::fs_zoned_reconcile(fs)?;
+
     /* in case we don't run journal replay, i.e. norecovery mode */
     fs.flags.set(Flag::accounting_replay_done, true);
 

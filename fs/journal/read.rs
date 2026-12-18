@@ -773,22 +773,43 @@ impl Found {
     }
 }
 
+/// Maximum sliding-window buffer for reading a journal bucket (4 MiB == JOURNAL_ENTRY_SIZE_MAX).
+const JOURNAL_READ_CHUNK_BYTES: usize = 4 << 20;
+/// Maximum single bio transfer size (1 MiB == 256 * 4 KiB <= BIO_MAX_VECS even for vmalloc).
+const JOURNAL_READ_BIO_MAX_BYTES: usize = 1 << 20;
+
 struct DevReader<'a> {
-    fs:      &'a Fs,
-    ca:      &'a DevIoRef<DevReadRefKind>,
-    buckets: Vec<u64>,
-    found:   Found,
-    bio:     BioBox<Bio<Buffer<IoBuf>>>,
+    fs:          &'a Fs,
+    ca:          &'a DevIoRef<DevReadRefKind>,
+    buckets:     Vec<u64>,
+    found:       Found,
+    buf:         IoBuf,
+    bio:         BioBox<Bio<Buffer<IoBuf>>>,
+    bio_bytes:   usize,
+    chunk_bytes: usize,
 }
 
 impl<'a> DevReader<'a> {
     fn new(fs: &'a Fs, ca: &'a DevIoRef<DevReadRefKind>, buckets: Vec<u64>) -> Result<Self, BchError> {
-        let bytes = (ca.bucket_bytes() as usize).next_power_of_two();
-        let buf = io_buf(bytes, Flags::empty()).map_err(|_| fs.err(Errcode::ENOMEM_journal_read_buf_realloc))?;
+        let chunk_bytes = (ca.bucket_bytes() as usize).next_power_of_two().min(JOURNAL_READ_CHUNK_BYTES);
+        let bio_bytes = chunk_bytes.min(JOURNAL_READ_BIO_MAX_BYTES);
+        let buf = io_buf(chunk_bytes, Flags::empty()).map_err(|_| fs.err(Errcode::ENOMEM_journal_read_buf_realloc))?;
+        let bio_buf = io_buf(bio_bytes, Flags::empty()).map_err(|_| fs.err(Errcode::ENOMEM_journal_read_buf_realloc))?;
         let bio = BioBox::<Bio<Buffer<_>>>::new::<BchError, _>(
-            Buffer::nr_vecs(&buf), c::req_op_REQ_OP_READ, |b| b.init_from(|bio| Ok(Buffer::fill(bio, buf))))?;
+            Buffer::nr_vecs(&bio_buf), c::req_op_REQ_OP_READ, |b| b.init_from(|bio| Ok(Buffer::fill(bio, bio_buf))))?;
         let found = Found { seqs: Vec::from_elem(0, buckets.len())?, head: None };
-        Ok(DevReader { fs, ca, buckets, found, bio })
+        Ok(DevReader { fs, ca, buckets, found, buf, bio, bio_bytes, chunk_bytes })
+    }
+
+    fn read_window(&mut self, sector: u64, bytes: usize) -> Result<(), BchError> {
+        let mut done = 0usize;
+        while done < bytes {
+            let len = (bytes - done).min(self.bio_bytes);
+            let src = read_at(self.ca, &mut self.bio, sector + (done as u64 >> 9), len)?;
+            self.buf[done..done + len].copy_from_slice(src);
+            done += len;
+        }
+        Ok(())
     }
 
     fn nr(&self) -> usize {
@@ -810,92 +831,115 @@ impl<'a> DevReader<'a> {
         let (mut offset, end) = (start, start + bucket_size);
         let mut saw_bad = false;
 
-        let submit_time = local_clock();
-        let ret = read_at(ca, &mut self.bio, offset, ca.bucket_bytes() as usize);
-
-        ca.account_io_completion(MemberErrorType::read, submit_time, ret.is_ok());
-
-        let Ok(buf) = ret else {
-            ratelimit!(ca.log()).err(message!(
-                "journal read error: sector {}", offset));
-            /*
-             * We don't error out of the recovery process
-             * here, since the relevant journal entry may be
-             * found on a different device, and missing or
-             * no journal entries will be handled later
-             */
-            return Ok(());
-        };
-
         while offset < end {
-            let j = &mut buf[((offset - start) << 9) as usize..];
-            let h = cast_plain_mut::<Head<Jset>>(j).expect("a jset's header");
+            let win_start = offset;
+            let to_read = (((end - offset) << 9) as usize).min(self.chunk_bytes);
+            let win_end = win_start + (to_read as u64 >> 9);
 
-            let j = match validate::jset_validate_early(fs, Some(ca), h, offset, (end - offset) as u32)? {
-                JsetCheck::Ok => Jset::<Unvalidated>::from_bytes_mut(j).expect("a jset, cut to fit its bucket"),
-                JsetCheck::None | JsetCheck::Bad => {
-                    if !saw_bad {
-                        return Ok(());
-                    }
-                    /*
-                     * On checksum error we don't really trust the size
-                     * field of the journal entry we read, so try reading
-                     * again at next block boundary:
-                     */
-                    offset += 1 << fs.block_bits();
-                    continue;
-                }
-            };
+            let submit_time = local_clock();
+            let ret = self.read_window(win_start, to_read);
 
-            let sectors = j.sectors(fs.block_bits()) as u64;
-            let seq = j.seq.get();
-            if self.found.head.as_ref().is_none_or(|h| seq > h.seq) {
-                self.found.head = Some(WriteHead {
-                    seq,
-                    bucket:       bucket as u32,
-                    sectors_free: (end - offset - sectors) as u32,
-                });
-            }
+            ca.account_io_completion(MemberErrorType::read, submit_time, ret.is_ok());
 
-            /*
-             * This happens sometimes if we don't have discards on -
-             * when we've partially overwritten a bucket with new
-             * journal entries. We don't need the rest of the
-             * bucket:
-             */
-            if seq < self.found.seqs[bucket] {
+            if ret.is_err() {
+                ratelimit!(ca.log()).err(message!(
+                    "journal read error: sector {}", win_start));
+                /*
+                 * We don't error out of the recovery process
+                 * here, since the relevant journal entry may be
+                 * found on a different device, and missing or
+                 * no journal entries will be handled later
+                 */
                 return Ok(());
             }
 
-            self.found.seqs[bucket] = seq;
+            let buf = &mut self.buf[..to_read];
+            while offset < win_end {
+                let rel = ((offset - win_start) << 9) as usize;
+                let avail_bytes = buf.len() - rel;
+                if avail_bytes < core::mem::size_of::<Head<Jset>>() {
+                    break;
+                }
 
-            let (csum_good, csum) = jset_csum_good(fs, j);
+                let j = &mut buf[rel..];
+                let h = cast_plain_mut::<Head<Jset>>(j).expect("a jset's header");
 
-            ca.account_io_completion(MemberErrorType::checksum, 0, csum_good);
+                let check = validate::jset_validate_early(fs, Some(ca), h, offset, (end - offset) as u32)?;
+                let j = match check {
+                    JsetCheck::Ok => {
+                        let entry_bytes = core::mem::size_of::<Head<Jset>>() + h.u64s() * core::mem::size_of::<u64>();
+                        if entry_bytes > avail_bytes {
+                            if rel > 0 && win_end < end {
+                                break;
+                            }
+                            return Ok(());
+                        }
+                        Jset::<Unvalidated>::from_bytes_mut(j).expect("a jset, cut to fit its bucket")
+                    }
+                    JsetCheck::None | JsetCheck::Bad => {
+                        if !saw_bad {
+                            return Ok(());
+                        }
+                        /*
+                         * On checksum error we don't really trust the size
+                         * field of the journal entry we read, so try reading
+                         * again at next block boundary:
+                         */
+                        offset += 1 << fs.block_bits();
+                        continue;
+                    }
+                };
 
-            if !csum_good {
+                let sectors = j.sectors(fs.block_bits()) as u64;
+                let seq = j.seq.get();
+                if self.found.head.as_ref().is_none_or(|h| seq > h.seq) {
+                    self.found.head = Some(WriteHead {
+                        seq,
+                        bucket:       bucket as u32,
+                        sectors_free: (end - offset - sectors) as u32,
+                    });
+                }
+
                 /*
-                 * Don't print an error here, we'll print the error
-                 * later if we need this journal entry
+                 * This happens sometimes if we don't have discards on -
+                 * when we've partially overwritten a bucket with new
+                 * journal entries. We don't need the rest of the
+                 * bucket:
                  */
-                saw_bad = true;
+                if seq < self.found.seqs[bucket] {
+                    return Ok(());
+                }
+
+                self.found.seqs[bucket] = seq;
+
+                let (csum_good, csum) = jset_csum_good(fs, j);
+
+                ca.account_io_completion(MemberErrorType::checksum, 0, csum_good);
+
+                if !csum_good {
+                    /*
+                     * Don't print an error here, we'll print the error
+                     * later if we need this journal entry
+                     */
+                    saw_bad = true;
+                }
+
+                if let Err(e) = j.encrypt(fs) {
+                    fs_fatal_error!(fs, "decrypting journal entry: {}", e);
+                }
+
+                let ptr = JournalPtr {
+                    csum_good,
+                    csum,
+                    dev:           ca.dev_idx,
+                    bucket:        bucket as u32,
+                    bucket_offset: (offset - start) as u32,
+                    sector:        offset,
+                };
+                read.lock().entry_add(fs, ca, ptr, j)?;
+
+                offset += sectors;
             }
-
-            if let Err(e) = j.encrypt(fs) {
-                fs_fatal_error!(fs, "decrypting journal entry: {}", e);
-            }
-
-            let ptr = JournalPtr {
-                csum_good,
-                csum,
-                dev:           ca.dev_idx,
-                bucket:        bucket as u32,
-                bucket_offset: (offset - start) as u32,
-                sector:        offset,
-            };
-            read.lock().entry_add(fs, ca, ptr, j)?;
-
-            offset += sectors;
         }
 
         Ok(())
