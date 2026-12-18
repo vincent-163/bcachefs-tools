@@ -505,6 +505,18 @@ impl<'a> Worker<'a> {
             if fs.opts.nochanges.get() || ca.zoned_bucket_unwritable(bucket.offset) {
                 return Ok(());
             }
+            let (dirty, cached, stripe) = (a.v().dirty_sectors, a.v().cached_sectors, a.v().stripe_sectors);
+            if dirty != 0 || cached != 0 || stripe != 0 {
+                let zone_idx = bucket.offset;
+                fs.event_inc(events::zoned_wp_mismatch);
+                let mut msg = fs.log().msg();
+                prt!(msg, "zoned: refusing REQ_OP_ZONE_RESET on dev {} zone {} with live sectors \
+                     (dirty={} cached={} stripe={})\n{}",
+                     &*ca, zone_idx, dirty, cached, stripe,
+                     a.as_sc().to_text(fs));
+                fs.emergency_read_only(&mut msg);
+                return fs.throw(Errcode::emergency_ro);
+            }
         } else if !discard_opt_enabled(fs, &ca) ||
                   blkdev::max_discard_sectors(ca.bdev()) == 0 ||
                   fs.opts.nochanges.get() {
@@ -574,10 +586,13 @@ impl<'a> Worker<'a> {
             let zone_idx = bucket.offset;
             if d.is_zone_reset {
                 if let Err(st) = d.status {
+                    d.ca.zoned_quarantine_bucket(zone_idx);
                     fs.event_inc(events::zoned_io_error);
-                    fs.log().err(crate::message!(
-                        "zoned: REQ_OP_ZONE_RESET failed on dev {} zone {} (status {:?}); keeping need_discard",
-                        &*d.ca, zone_idx, st));
+                    let mut msg = fs.log().msg();
+                    prt!(msg, "zoned: REQ_OP_ZONE_RESET failed on dev {} zone {} (status {:?}); \
+                         quarantining zone and keeping need_discard\n",
+                         &*d.ca, zone_idx, st);
+                    fs.emergency_read_only(&mut msg);
                     continue;
                 }
                 fs.event_inc_trace(events::zoned_zone_reset, |out| {

@@ -269,11 +269,28 @@ impl<'a> InFlight<'a> {
                 }
                 errs.fail(dev, status);
             } else if let ReplicaTrack::Zoned(track) = r.track {
-                let bucket = {
+                let geom = {
                     let rcu = read_lock();
-                    fs.dev_rcu(r.dev.into(), &rcu).map(|ca| ca.sector_to_bucket(track.planned_offset))
+                    fs.dev_rcu(r.dev.into(), &rcu).map(|ca| {
+                        let b = ca.sector_to_bucket(track.planned_offset);
+                        (b, ca.bucket_to_sector(b), u64::from(ca.zoned_bucket_cap(b)))
+                    })
                 };
-                if let Some(bucket) = bucket {
+                if let Some((bucket, zone_start, zone_cap)) = geom {
+                    let valid_sector = actual_sector >= zone_start
+                        && actual_sector.checked_add(u64::from(track.sectors))
+                            .is_some_and(|end| end <= zone_start + zone_cap);
+                    if !valid_sector {
+                        fs.event_inc(events::zoned_wp_mismatch);
+                        let mut msg = fs.log().msg();
+                        crate::prt!(
+                            msg,
+                            "zoned: ZONE_APPEND returned out-of-bounds sector {} (len {}) for dev {} zone {} [{}..{})\n",
+                            actual_sector, track.sectors, r.dev, bucket, zone_start, zone_start + zone_cap);
+                        fs.emergency_read_only(&mut msg);
+                        errs.fail(r.dev, crate::c::BLK_STS_IOERR as u8);
+                        continue;
+                    }
                     if let Some(ob) = fs.open_bucket(r.dev.into(), bucket) {
                         ob.zoned_sectors_written.fetch_add(track.sectors, Relaxed);
                     }
@@ -281,13 +298,17 @@ impl<'a> InFlight<'a> {
                 if track.key_end > track.key_start {
                     fs.event_inc(events::zoned_zone_append);
                     fs.event_add(events::zoned_zone_append_sectors, u64::from(track.sectors));
-                    let _ = appends.push(AppendRemap {
+                    if appends.push(AppendRemap {
                         key_start: track.key_start,
                         key_end: track.key_end,
                         dev: r.dev,
                         planned_offset: track.planned_offset,
                         actual_sector,
-                    });
+                    }).is_err() {
+                        fs.event_inc(events::zoned_io_error);
+                        errs.fail(r.dev, crate::c::BLK_STS_RESOURCE as u8);
+                        continue;
+                    }
                 }
             }
             if let ReplicaTrack::Nocow { bucket, unflushed } = r.track {

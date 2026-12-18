@@ -26,7 +26,11 @@
 - **Open/Active Zone Budget & Deadlock Prevention**:
   - Tracks `DevZoned::open_zones` against `effective_max_open = min_non_zero(max_open_zones, max_active_zones)`, reserving 1 slot for `Watermark::copygc`.
   - Caps hashed `WritePoint` count via `zoned_max_writepoints()` and evicts idle SWR buckets from `a.partial` and idle `WritePoint`s (`reconcile_write_point`, `copygc.write_point`, LRU hashed write points via non-blocking `try_lock()`) in `zoned_reclaim_open_zone()`.
-  - Uses a zero-allocation intrusive singly-linked list (`Dev::zoned_close_head` + `OpenBucketSlot::zoned_close_next`) for asynchronous `zoned_close_work` (`Finish` partially-written zones, `Reset` uncommitted zones) while keeping the bucket pinned in `open_buckets_hash` until completion.
+  - Uses a zero-allocation intrusive singly-linked list (`Dev::zoned_close_head` + `OpenBucketSlot::zoned_close_next`) for asynchronous `zoned_close_work` (`Finish` partially-written zones; uncommitted zones with submitted IO are finished and quarantined via `ZONE_FLAG_QUARANTINE` rather than reset unchecked) while keeping the bucket pinned in `open_buckets_hash` until completion.
+- **Safety Guardrails & Fail-Closed Protection**:
+  - **Single Verified Runtime Reset Path**: Runtime `REQ_OP_ZONE_RESET` is strictly confined to the journal-ordered `discard` pipeline (after journal flush and rewind advancement) and verifies `dirty_sectors == 0 && cached_sectors == 0 && stripe_sectors == 0` before issuing any reset.
+  - **Dual-Verified Recovery Reset**: Before `fs_zoned_reconcile()` resets any non-empty `DataType::free` SWR zone, it confirms `alloc` and `backpointers` are undamaged (and not `norecovery`), verifies `dirty/cached/stripe_sectors == 0`, flushes the btree write buffer, and scans `Btree::backpointers` for the bucket range to ensure zero live references exist.
+  - **Fail-Closed on Mismatch / IO Error**: Out-of-bounds `ZONE_APPEND` completion sectors, `ZONE_RESET`/`ZONE_FINISH` IO failures, or live-sector/backpointer conflicts trigger `emergency_read_only()` (or reject `rw` mount during recovery) while preserving `-o ro,nochanges` read-only salvage mounts.
 - **Mandatory Zone Reset & CopyGC Awareness**:
   - `fs/alloc/discard.rs` issues `REQ_OP_ZONE_RESET` for SWR buckets regardless of `nodiscard` or `max_discard_sectors == 0`, refusing to mark failed resets `DataType::free`.
   - `fs/alloc/free_space.rs` (`discards_wanted`), `fs/alloc/bucket_alloc.rs`, and `fs/data/copygc.rs` (`dev_wait_amount`) account for Conventional vs SWR zone separation so free conventional zones never mask SWR exhaustion or suppress CopyGC/discard wakeups.
@@ -46,7 +50,7 @@
 
 ## 2. Simulated HM-SMR Test Matrix & Results
 
-All 7 end-to-end test suites were executed in a Linux `6.19.14` QEMU test VM with `CONFIG_BCACHEFS_DEBUG=y` enabled:
+All 8 end-to-end test suites were executed in a Linux `6.19.14` QEMU test VM with `CONFIG_BCACHEFS_DEBUG=y` enabled:
 
 | Test | Device / Configuration | What Was Verified | Key Observed Metrics | Result |
 |------|------------------------|-------------------|----------------------|--------|
@@ -57,6 +61,7 @@ All 7 end-to-end test suites were executed in a Linux `6.19.14` QEMU test VM wit
 | **Test 5** | Hybrid Tiered: 128 MiB CMR (`--label=ssd`, `--metadata_target=ssd`) + 256 MiB HM-SMR (`--label=smr --data_allowed=user`, **only 2 conv zones**) | Multi-device tiered deployment with metadata/journal on CMR SSD and bulk user data on HM-SMR with minimal conventional zones; concurrent writes, remount, SHA-256 | Dev 0 CMR 64 KiB buckets + Dev 1 HM-SMR 4 MiB buckets, 0 errors | **PASS** |
 | **Test 6** | `null_blk` zoned: **16 GiB, real 256 MiB zone size** (524,288 sectors), 16 conv + 48 SWR, `max_open=8` + live `hm-smr-diag.sh` | End-to-end 32-bit `bucket_size_hi` (`256M` buckets), non-power-of-2 `max_append=255` sectors clamping, 4 concurrent writers (64 MiB), live `hm-smr-diag.sh`, clean `umount` finishes all 4 partial 256 MiB zones (`0` open left), `remount` + SHA-256 + `fsck -n` | `Bucket size: 256M`, `zone_sectors: 524288`, 576 `ZONE_APPEND`s (64.0 MiB), **0 open SWR after umount**, 0 errors | **PASS** |
 | **Test 7** | **`dm-flakey` `drop_writes`** on **16 GiB / 256 MiB HM-SMR** mid-write power-loss simulation | Durable writes + `sync`, streaming `O_DIRECT` writes interrupted by instantaneous `dm-flakey drop_writes` power cut, dirty unmount, power restore, dirty journal replay on 256 MiB journal bucket + `fs_zoned_reconcile()` + SHA-256 + post-crash writes + `fsck -n` | `zoned_recovery_reset=1`, `zoned_wp_mismatch=0`, `zoned_io_error=0`, durable SHA-256 100% OK, `fsck -n` clean | **PASS** |
+| **Test 8** | `null_blk` zoned: 256 MiB, 4 MiB zones, **Safety Guardrails** fault injection | Dirty free SWR zone under `-o ro,nochanges` & `-o norecovery` (zero resets), dual-verified `alloc+backpointers` recovery reset on normal `rw` mount, and live FULL SWR zone hardware reset -> `rw` mount fails closed (`EIO`) while `-o ro,nochanges` salvage mount succeeds | 0 unintended resets on RO/`norecovery`, `rw` mount fails closed on WP mismatch, RO salvage succeeds | **PASS** |
 
 ### Real Bugs Caught & Fixed During Virtual Verification
 1. **Kernel stack overflow in `data::write::write()`**: Storing `AppendRemap` inline inside `ReplicaErrs` expanded `write()`'s async state machine stack frame to 10,104 bytes. Moving remaps to a `Vec<AppendRemap>` on `InFlight` (drained inside `write_batch()`) and merging `nocow`/`zoned` tracking into a compact enum reduced `write()`'s stack frame 8.5x down to **1,192 bytes**.

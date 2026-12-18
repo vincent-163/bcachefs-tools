@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 use pin_init::Zeroable;
 
 use crate::alloc::background::alloc_to_v4;
+use crate::alloc::backpointers::BackpointerPos;
 use crate::alloc::foreground::OpenBucketSlot;
 use crate::btree::bkey::pos;
 use crate::btree::iter::{BtreeIter, BtreeIterFlags};
@@ -32,19 +33,23 @@ use crate::{message, prt};
 pub const ZONE_FLAG_CONV: u8 = 1 << 0;
 pub const ZONE_FLAG_OFFLINE: u8 = 1 << 1;
 pub const ZONE_FLAG_READONLY: u8 = 1 << 2;
+pub const ZONE_FLAG_QUARANTINE: u8 = 1 << 3;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZoneCloseAction {
     Finish = 1,
-    Reset = 2,
+    /// Uncommitted SWR zone that had write IO submitted: finish it to release
+    /// the hardware open-zone slot and quarantine it from further allocation
+    /// rather than issuing an unchecked runtime ZONE_RESET.
+    FinishQuarantine = 2,
 }
 
 impl ZoneCloseAction {
     fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::Finish),
-            2 => Some(Self::Reset),
+            2 => Some(Self::FinishQuarantine),
             _ => None,
         }
     }
@@ -231,9 +236,18 @@ impl Dev {
 
     pub fn zoned_bucket_unwritable(&self, b: u64) -> bool {
         self.zoned().is_some_and(|z| {
-            z.zone_flags.get(b as usize)
-                .is_some_and(|f| f.load(Relaxed) & (ZONE_FLAG_OFFLINE | ZONE_FLAG_READONLY) != 0)
+            z.zone_flags.get(b as usize).is_some_and(|f| {
+                f.load(Relaxed) & (ZONE_FLAG_OFFLINE | ZONE_FLAG_READONLY | ZONE_FLAG_QUARANTINE) != 0
+            })
         })
+    }
+
+    pub fn zoned_quarantine_bucket(&self, b: u64) {
+        if let Some(z) = self.zoned() {
+            if let Some(f) = z.zone_flags.get(b as usize) {
+                f.fetch_or(ZONE_FLAG_QUARANTINE, Relaxed);
+            }
+        }
     }
 
     pub fn zoned_max_append_sectors(&self, b: u64) -> u32 {
@@ -300,11 +314,12 @@ impl Dev {
             writeln!(out, "zoned: false");
             return;
         };
-        let (mut ro, mut off) = (0u32, 0u32);
+        let (mut ro, mut off, mut quar) = (0u32, 0u32, 0u32);
         for f in &z.zone_flags {
             let v = f.load(Relaxed);
             if v & ZONE_FLAG_READONLY != 0 { ro += 1; }
             if v & ZONE_FLAG_OFFLINE != 0 { off += 1; }
+            if v & ZONE_FLAG_QUARANTINE != 0 { quar += 1; }
         }
         writeln!(out, "zoned: true");
         writeln!(out, "zone_sectors: {}", z.zone_sectors);
@@ -319,6 +334,7 @@ impl Dev {
         writeln!(out, "max_zone_append_sectors: {}", z.max_zone_append_sectors);
         writeln!(out, "readonly_zones: {ro}");
         writeln!(out, "offline_zones: {off}");
+        writeln!(out, "quarantined_zones: {quar}");
     }
 }
 
@@ -350,34 +366,33 @@ pub(crate) fn zoned_close_work(ca: &Dev) {
         };
 
         let sector = ca.bucket_to_sector(bucket);
-        let op = match action {
-            ZoneCloseAction::Finish => ZoneMgmtOp::Finish,
-            ZoneCloseAction::Reset  => ZoneMgmtOp::Reset,
-        };
+        if action == ZoneCloseAction::FinishQuarantine {
+            fs.log().warn(message!(
+                "zoned: dev {ca} zone {bucket} had uncommitted write IO; finishing and quarantining until next verified recovery"));
+        }
 
         if !fs.opts().nochanges.get() && !ca.zoned_bucket_unwritable(bucket) {
             if let Some(ca_io) = fs.dev_get_ioref::<DevWriteRefKind>(ca.dev_idx.into()) {
-                match blkdev::zone_mgmt(ca_io.bdev(), op, sector, z.zone_sectors) {
-                    Ok(()) => match action {
-                        ZoneCloseAction::Finish => {
-                            fs.event_inc_trace(events::zoned_zone_finish, |out| {
-                                prt!(out, "dev {ca} zone {bucket} sector {sector}");
-                            });
-                        }
-                        ZoneCloseAction::Reset => {
-                            fs.event_inc_trace(events::zoned_zone_reset, |out| {
-                                prt!(out, "dev {ca} zone {bucket} sector {sector} (uncommitted)");
-                            });
-                        }
-                    },
+                match blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Finish, sector, z.zone_sectors) {
+                    Ok(()) => {
+                        fs.event_inc_trace(events::zoned_zone_finish, |out| {
+                            prt!(out, "dev {ca} zone {bucket} sector {sector}");
+                        });
+                    }
                     Err(e) => {
+                        ca.zoned_quarantine_bucket(bucket);
                         fs.event_inc_trace(events::zoned_io_error, |out| {
                             prt!(out, "dev {ca} zone {bucket} {action:?} failed: {e}");
                         });
-                        fs.log().err(message!("zoned: dev {ca} zone {bucket} {action:?} at sector {sector} failed: {e}"));
+                        let mut msg = fs.log().msg();
+                        prt!(msg, "zoned: dev {ca} zone {bucket} {action:?} at sector {sector} failed: {e}\n");
+                        fs.emergency_read_only(&mut msg);
                     }
                 }
             }
+        }
+        if action == ZoneCloseAction::FinishQuarantine {
+            ca.zoned_quarantine_bucket(bucket);
         }
 
         ca.zoned_open_zone_put();
@@ -410,7 +425,15 @@ pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
     }
 
     let rw = !fs.opts().read_only.get() && !fs.opts().nochanges.get() && fs.flags.get(FsFlag::may_go_rw);
+    let allow_auto_reset = rw
+        && !fs.opts().norecovery.get()
+        && !fs.btree_lost_data(Btree::alloc)
+        && !fs.btree_lost_data(Btree::backpointers)
+        && !fs.flags.get(FsFlag::errors_not_fixed)
+        && !fs.flags.get(FsFlag::error);
     let trans = btree_trans!(fs);
+    let mut wb_flushed = false;
+    let mut total_mismatches: u32 = 0;
 
     for dev_idx in 0..fs.nr_devices() {
         let ca_opt = {
@@ -459,28 +482,68 @@ pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
                 continue;
             }
 
-            let data_type: DataType = trans.lockrestart_do(|t| {
+            let (data_type, dirty_sectors, cached_sectors, stripe_sectors) = trans.lockrestart_do(|t| {
                 let mut iter = BtreeIter::new(t, Btree::alloc, pos(u64::from(dev_idx), b),
                                               BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
-                let Some(k) = iter.peek_slot(t)? else { return Ok(DataType::free) };
-                Ok(alloc_to_v4(k).data_type())
+                let Some(k) = iter.peek_slot(t)? else {
+                    return Ok((DataType::free, 0u32, 0u32, 0u32));
+                };
+                let a = alloc_to_v4(k);
+                Ok((a.data_type(), a.dirty_sectors, a.cached_sectors, a.stripe_sectors))
             })?;
 
             match data_type {
                 DataType::free => {
                     if !cond.is_empty() {
-                        if rw {
-                            if let Err(e) = blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Reset, start, z.zone_sectors) {
-                                fs.event_inc(events::zoned_io_error);
-                                fs.log().err(message!("zoned: recovery reset failed on dev {ca} zone {b}: {e}"));
-                                return Err(BchError::from(e));
-                            }
-                            fs.event_inc_trace(events::zoned_recovery_reset, |out| {
-                                prt!(out, "dev {ca} zone {b} cond {:?} wp {wp}", cond);
-                            });
-                            resets += 1;
-                        } else {
+                        if !rw {
                             fs.log().warn(message!("zoned: dev {ca} free zone {b} is non-empty ({:?}, wp={wp}) on ro mount", cond));
+                        } else if !allow_auto_reset {
+                            mismatches += 1;
+                            fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
+                                prt!(out, "dev {ca} zone {b} refusing recovery reset (alloc/backpointers damaged or norecovery)");
+                            });
+                            fs.log().err(message!(
+                                "zoned: refusing automatic ZONE_RESET on dev {ca} zone {b} ({:?}, wp={wp}): \
+                                 alloc/backpointers damaged or norecovery active; mount with -o ro,nochanges or run fsck",
+                                cond));
+                        } else if dirty_sectors != 0 || cached_sectors != 0 || stripe_sectors != 0 {
+                            mismatches += 1;
+                            fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
+                                prt!(out, "dev {ca} zone {b} free alloc has live sectors dirty={dirty_sectors} cached={cached_sectors} stripe={stripe_sectors}");
+                            });
+                            fs.log().err(message!(
+                                "zoned: refusing ZONE_RESET on dev {ca} zone {b}: alloc says free but \
+                                 dirty={dirty_sectors} cached={cached_sectors} stripe={stripe_sectors}"));
+                        } else {
+                            if !wb_flushed {
+                                trans.write_buffer_flush_sync()?;
+                                wb_flushed = true;
+                            }
+                            let bp_range = BackpointerPos::bucket_range(ca, pos(u64::from(dev_idx), b));
+                            let live_bp = trans.lockrestart_do(|t| {
+                                let mut iter = BtreeIter::new(t, Btree::backpointers, *bp_range.start(),
+                                                              BtreeIterFlags::empty());
+                                Ok(iter.peek(t)?.filter(|k| k.k.p <= *bp_range.end()).map(|k| k.k.p))
+                            })?;
+                            if let Some(bp_pos) = live_bp {
+                                mismatches += 1;
+                                fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
+                                    prt!(out, "dev {ca} zone {b} free alloc has live backpointer at {bp_pos}");
+                                });
+                                fs.log().err(message!(
+                                    "zoned: refusing ZONE_RESET on dev {ca} zone {b}: alloc says free but \
+                                     live backpointer exists at {bp_pos}"));
+                            } else {
+                                if let Err(e) = blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Reset, start, z.zone_sectors) {
+                                    fs.event_inc(events::zoned_io_error);
+                                    fs.log().err(message!("zoned: recovery reset failed on dev {ca} zone {b}: {e}"));
+                                    return Err(BchError::from(e));
+                                }
+                                fs.event_inc_trace(events::zoned_recovery_reset, |out| {
+                                    prt!(out, "dev {ca} zone {b} cond {:?} wp {wp}", cond);
+                                });
+                                resets += 1;
+                            }
                         }
                     }
                 }
@@ -509,10 +572,18 @@ pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
             }
         }
 
+        total_mismatches += mismatches;
         if resets != 0 || finishes != 0 || mismatches != 0 {
             fs.log().info(message!(
                 "zoned: reconciled dev {ca}: reset={resets}, finished={finishes}, wp_mismatches={mismatches}"));
         }
+    }
+
+    if total_mismatches != 0 && rw {
+        fs.log().err(message!(
+            "zoned: failing rw mount due to {total_mismatches} zone/metadata mismatch(es); \
+             mount with -o ro,nochanges to salvage data or run bcachefs fsck"));
+        return Err(BchError::from(Errno::EIO));
     }
 
     Ok(())

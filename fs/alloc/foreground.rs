@@ -898,9 +898,12 @@ impl Fs {
             fast_discard_bucket_add(ca, bucket);
         }
 
-        // For SWR zones, finish partially written zones or reset uncommitted zones
-        // asynchronously while keeping the bucket in open_buckets_hash so nothing
-        // can reallocate or discard it before the zone command completes.
+        // For SWR zones, finish partially written zones asynchronously while
+        // keeping the bucket in open_buckets_hash so nothing can reallocate or
+        // discard it before the zone command completes. Uncommitted zones that
+        // had IO submitted are finished and quarantined rather than reset here;
+        // runtime ZONE_RESET is strictly confined to the journal-ordered discard
+        // pipeline and verified mount-time reconciliation.
         if ca.is_swr_bucket(bucket) {
             let io_submitted = o.zoned_io_submitted.load(Relaxed);
             let written = o.zoned_sectors_written.load(Relaxed);
@@ -908,7 +911,7 @@ impl Fs {
             let action = if !io_submitted {
                 None
             } else if counted == DataType::free {
-                Some(crate::init::zoned::ZoneCloseAction::Reset)
+                Some(crate::init::zoned::ZoneCloseAction::FinishQuarantine)
             } else if written < zone_cap {
                 Some(crate::init::zoned::ZoneCloseAction::Finish)
             } else {
