@@ -80,6 +80,17 @@ void bch2_set_current_wake_cpu(int cpu);
 unsigned bch2_num_online_cpus(void);
 bool bch2_fatal_signal_pending(void);
 bool bch2_bdev_rot(struct block_device *bdev);
+bool bch2_bdev_is_zoned(struct block_device *bdev);
+u64 bch2_bdev_zone_sectors(struct block_device *bdev);
+u32 bch2_bdev_nr_zones(struct block_device *bdev);
+u32 bch2_bdev_max_open_zones(struct block_device *bdev);
+u32 bch2_bdev_max_active_zones(struct block_device *bdev);
+u32 bch2_bdev_max_zone_append_sectors(struct block_device *bdev);
+typedef int (*bch2_report_zone_cb)(u64 start, u64 len, u64 capacity, u64 wp,
+				   u8 zone_type, u8 cond, u32 idx, void *data);
+int bch2_blkdev_report_zones(struct block_device *bdev, u64 sector, u32 nr_zones,
+			     bch2_report_zone_cb cb, void *data);
+int bch2_blkdev_zone_mgmt(struct block_device *bdev, u32 op, u64 sector, u64 nr_sectors);
 struct workqueue_struct *bch2_alloc_workqueue(const char *name, unsigned flags, int max_active);
 void bch2_set_worker_desc(const char *desc);
 struct task_struct *bch2_kthread_create(int (*fn)(void *), void *data, const char *name);

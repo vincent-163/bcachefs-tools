@@ -1558,6 +1558,7 @@ pub enum SbFeature {
     no_alloc_info = 21,
     small_image = 22,
     no_default_sb = 23,
+    zoned = 24,
 }
 
 #[stable_enum(open)]

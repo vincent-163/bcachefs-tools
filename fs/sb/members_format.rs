@@ -41,9 +41,10 @@ pub struct Member {
     pub uuid: __uuid_t,
     pub nbuckets: Le64, /* device size */
     pub first_bucket: Le16, /* index of first bucket used */
-    pub bucket_size: Le16, /* sectors */
+    pub bucket_size: Le16, /* sectors (low 16 bits) */
     pub btree_bitmap_shift: u8,
-    pub pad: [u8; 3],
+    pub pad: u8,
+    pub bucket_size_hi: Le16, /* sectors (high 16 bits, 0 on pre-zoned) */
     pub last_mount: Le64, /* time_t */
 
     #[members]
@@ -118,6 +119,23 @@ impl Member {
         self.failure_domain = d;
         Ok(())
     }
+
+    pub fn bucket_size_sectors(&self) -> u32 {
+        u32::from(self.bucket_size.get()) | (u32::from(self.bucket_size_hi.get()) << 16)
+    }
+
+    pub fn set_bucket_size_sectors(&mut self, sectors: u32) {
+        self.bucket_size = Le16::new(sectors as u16);
+        self.bucket_size_hi = Le16::new((sectors >> 16) as u16);
+    }
+
+    pub fn set_bucket_size_sectors_checked(&mut self, sectors: u32) -> Result<(), ()> {
+        if sectors > Self::BUCKET_SIZE_SECTORS_MAX {
+            return Err(());
+        }
+        self.set_bucket_size_sectors(sectors);
+        Ok(())
+    }
 }
 
 /*
@@ -126,6 +144,8 @@ impl Member {
  */
 impl Member {
     pub const MIN_NBUCKETS: u32 = 1 << 9;
+    pub const MIN_NBUCKETS_ZONED: u32 = 32;
+    pub const BUCKET_SIZE_SECTORS_MAX: u32 = 1 << 22; /* 2 GiB */
 
     pub const BTREE_BITMAP_SHIFT_MAX: u32 = 58;
 
@@ -153,8 +173,9 @@ pub struct MemberFlags {
     rotational:                     bool,
     rotational_set:                 bool,
     #[bits(4)]  initialized:        MemberInitialized,
-    /* 38-46 free, was FAILURE_DOMAIN (now a string, member.failure_domain) */
-    __:                             u9,
+    /* 38: zoned device (HM-SMR / ZBD), 39-46 free */
+    zoned:                          bool,
+    __:                             u8,
     /// Reconcile parked work that can't be read without this device: the
     /// pending list is retried when it's next online
     unpark_on_online:               bool,

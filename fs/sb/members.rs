@@ -83,11 +83,12 @@ pub struct MemberCpu {
     pub nbuckets: u64, /* device size */
     pub nbuckets_minus_first: u64,
     pub first_bucket: u16, /* index of first bucket used */
-    pub bucket_size: u16, /* sectors */
+    pub bucket_size: u32, /* sectors */
     pub failure_domain: u16,
     pub data_allowed: DataTypes,
     pub state: MemberState,
     pub discard: bool,
+    pub zoned: bool,
     pub durability: u8,
     pub freespace_initialized: bool,
     pub initialized: MemberInitialized,
@@ -372,14 +373,18 @@ fn validate_member(err: &mut Printbuf, m: &Member, sb: &Sb<Unvalidated>, i: u32)
 
     // wrapping, as C's: a first_bucket past nbuckets isn't caught here
     let usable = nbuckets.wrapping_sub(m.first_bucket.get().into());
-    sb_err_on!(err, usable < Member::MIN_NBUCKETS.into(), invalid_sb_members,
-               "device {i}: not enough buckets (got {usable}, min {})", Member::MIN_NBUCKETS)?;
+    let min_nbuckets = if m.zoned() { Member::MIN_NBUCKETS_ZONED } else { Member::MIN_NBUCKETS };
+    sb_err_on!(err, usable < min_nbuckets.into(), invalid_sb_members,
+               "device {i}: not enough buckets (got {usable}, min {min_nbuckets})")?;
 
-    let (bucket_size, block_size) = (m.bucket_size.get(), sb.block_size.get());
+    let (bucket_size, block_size) = (m.bucket_size_sectors(), u32::from(sb.block_size.get()));
     sb_err_on!(err, bucket_size < block_size, invalid_sb_members,
                "device {i}: bucket size {bucket_size} smaller than block size {block_size}")?;
 
-    sb_err_on!(err, bucket_size < sb.btree_node_size(), invalid_sb_members,
+    sb_err_on!(err, bucket_size > Member::BUCKET_SIZE_SECTORS_MAX, invalid_sb_members,
+               "device {i}: bucket size {bucket_size} larger than max {}", Member::BUCKET_SIZE_SECTORS_MAX)?;
+
+    sb_err_on!(err, bucket_size < u32::from(sb.btree_node_size()), invalid_sb_members,
                "device {i}: bucket size {bucket_size} smaller than btree node size {}",
                sb.btree_node_size())?;
 
@@ -518,7 +523,7 @@ fn has_data_to_text<S: SbState>(out: &mut Printbuf, sb: &Sb<S>, idx: u32) {
 
 /// show-super's member: every field.
 pub fn member_to_text<S: SbState>(out: &mut Printbuf, m: &Member, sb: &Sb<S>, idx: u32) {
-    let bucket_size = u64::from(m.bucket_size.get());
+    let bucket_size = u64::from(m.bucket_size_sectors());
 
     label_to_text(out, m, sb);
     failure_domain_to_text(out, m);
@@ -548,6 +553,9 @@ pub fn member_to_text<S: SbState>(out: &mut Printbuf, m: &Member, sb: &Sb<S>, id
     out.newline();
     has_data_to_text(out, sb, idx);
     write!(out, "Rotational:\t{}\n", m.rotational() as u8);
+    if m.zoned() {
+        write!(out, "Zoned:\t1\n");
+    }
 
     match m.btree_bitmap_shift {
         s if s < 64 => prt!(out, "Btree allocated bitmap blocksize:\t{}\n", Bytes(1 << s)),
@@ -631,10 +639,11 @@ impl Member {
             nbuckets,
             nbuckets_minus_first:   nbuckets.wrapping_sub(first_bucket.into()),
             first_bucket,
-            bucket_size:            self.bucket_size.get(),
+            bucket_size:            self.bucket_size_sectors(),
             failure_domain:         0,
             state:                  self.state(),
             discard:                self.discard(),
+            zoned:                  self.zoned(),
             data_allowed:           self.data_allowed(),
             // one-biased on disk: 0 is the default, 1
             durability:             self.durability().checked_sub(1).unwrap_or(1),

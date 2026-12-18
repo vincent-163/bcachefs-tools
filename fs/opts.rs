@@ -609,7 +609,7 @@ pub struct Opts {
 
     /// Specifies the bucket size; must be greater than the btree node size
     #[opt(flags = device | human_readable | sb_field_sectors,
-          sb = Member.bucket_size,
+          sb = Member::bucket_size_sectors,
           hint = "size")]
     pub bucket_size: u32,
 

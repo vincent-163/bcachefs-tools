@@ -52,6 +52,9 @@ pub struct DevOpts {
     pub nbuckets: u64,
     pub fs_size: u64,
     pub opts: OptsGiven,
+    pub zoned: bool,
+    pub zone_sectors: u64,
+    pub nr_conv_zones: u32,
 }
 
 impl DevOpts {
@@ -136,12 +139,74 @@ pub fn format(
 ) -> Option<SbHandle> {
 
     // Get device size if not specified (needed for block size threshold)
+    // and probe zoned block device geometry (HM-SMR / ZNS).
+    let mut any_zoned = false;
     for dev in dev_slice.iter_mut() {
         if dev.fs_size == 0 {
             dev.fs_size = blkdev::size(dev.as_fd()).unwrap_or_else(|e| {
                 die(&format!("error getting size of {}: {e}", dev.path.to_string_lossy()))
             });
         }
+
+        if blkdev::is_zoned_fd(dev.as_fd()) {
+            any_zoned = true;
+            let zone_sectors = blkdev::zone_sectors_fd(dev.as_fd());
+            let nr_zones = blkdev::nr_zones_fd(dev.as_fd());
+            if zone_sectors == 0 || nr_zones == 0 {
+                die(&format!("{}: zoned device reported invalid geometry (zone_sectors={zone_sectors}, nr_zones={nr_zones})",
+                             dev.path.to_string_lossy()));
+            }
+            if zone_sectors > Member::BUCKET_SIZE_SECTORS_MAX as u64 {
+                die(&format!("{}: zone size ({} bytes) exceeds maximum bucket size ({} bytes)",
+                             dev.path.to_string_lossy(),
+                             zone_sectors << 9,
+                             (Member::BUCKET_SIZE_SECTORS_MAX as u64) << 9));
+            }
+            let zone_bytes = zone_sectors << 9;
+            if let Some(req_bs) = dev.opts.bucket_size && u64::from(req_bs) != zone_bytes {
+                die(&format!("{}: zoned device requires bucket_size == zone_size ({} bytes), got {} bytes",
+                             dev.path.to_string_lossy(), zone_bytes, req_bs));
+            }
+            dev.opts.set_bucket_size(zone_bytes as u32);
+
+            let mut nr_conv: u32 = 0;
+            let mut saw_non_conv = false;
+            blkdev::report_zones_fd(dev.as_fd(), 0, nr_zones, |z, _idx| {
+                if z.zone_type.is_conventional() && !saw_non_conv {
+                    nr_conv += 1;
+                } else {
+                    saw_non_conv = true;
+                }
+                Ok(())
+            }).unwrap_or_else(|e| {
+                die(&format!("{}: error reporting zones: {e}", dev.path.to_string_lossy()))
+            });
+
+            if nr_conv == 0 {
+                die(&format!("{}: zoned device has 0 conventional zones; at least 1 conventional zone is required for superblocks",
+                             dev.path.to_string_lossy()));
+            }
+
+            let data_allowed = dev.opts.data_allowed.unwrap_or(bcachefs_kernel::opts::DEFAULTS.data_allowed);
+            let needs_meta = data_allowed.has(bcachefs_kernel::format::DataType::journal)
+                || data_allowed.has(bcachefs_kernel::format::DataType::btree);
+            if needs_meta && nr_conv < 10 {
+                die(&format!("{}: zoned device has only {nr_conv} conventional zones (need >= 10 for superblock + journal + btree); use --data_allowed=user with a separate metadata device",
+                             dev.path.to_string_lossy()));
+            }
+
+            dev.zoned = true;
+            dev.zone_sectors = zone_sectors;
+            dev.nr_conv_zones = nr_conv;
+            let zoned_bytes = u64::from(nr_zones) * zone_bytes;
+            if dev.fs_size > zoned_bytes {
+                dev.fs_size = zoned_bytes;
+            }
+        }
+    }
+
+    if any_zoned && fs_opts.erasure_code == Some(true) {
+        die("erasure coding is not supported with zoned/HM-SMR devices");
     }
 
     let block_size = fs_opts.block_size.unwrap_or_else(|| pick_block_size(dev_slice) as u16);
@@ -211,6 +276,9 @@ pub fn format(
     if opts.version > MetadataVersion::disk_accounting_big_endian {
         sb.sb_mut().features |= SbFeatures::ALL;
     }
+    if any_zoned {
+        sb.sb_mut().features |= SbFeatures::zoned;
+    }
 
     // Internal UUID (different from user_uuid)
     sb.sb_mut().uuid.b = *uuid::Uuid::new_v4().as_bytes();
@@ -265,6 +333,7 @@ pub fn format(
         opt_set_sb_all(&mut sb, Some(idx as u32), &dev.opts);
         let m = sb.member_mut(idx as u32).unwrap();
         m.set_rotational_set(true);
+        m.set_zoned(dev.zoned);
     }
 
     // Deferred device options: labels resolve to a disk path against the sb we
@@ -329,8 +398,14 @@ pub fn format(
 
         if dev.sb_offset == 0 {
             dev.sb_offset = Sb::SECTOR as u64;
-            dev.sb_end = size_sectors;
+            dev.sb_end = if dev.zoned {
+                u64::from(dev.nr_conv_zones) * dev.zone_sectors
+            } else {
+                size_sectors
+            };
         }
+
+        let no_sb_at_end = opts.no_sb_at_end || (dev.zoned && dev.nr_conv_zones <= 2);
 
         if let Err(e) = sb_layout_init(
             &mut sb.sb_mut().layout,
@@ -339,13 +414,40 @@ pub fn format(
             opts.superblock_size,
             dev.sb_offset,
             dev.sb_end,
-            opts.no_sb_at_end,
+            no_sb_at_end,
         ) {
             eprintln!("Error: {}", e);
             return None;
         }
 
         let fd = dev.as_fd();
+
+        if dev.zoned {
+            // Reset all non-empty writable SWR zones so the new filesystem starts clean
+            let nr_zones = dev.nbuckets as u32;
+            let nr_conv = dev.nr_conv_zones;
+            let mut to_reset = Vec::new();
+            blkdev::report_zones_fd(fd, u64::from(nr_conv) * dev.zone_sectors,
+                                    nr_zones.saturating_sub(nr_conv), |z, _idx| {
+                if z.zone_type.is_seq_write_required()
+                    && !z.cond.is_empty()
+                    && !z.cond.is_offline()
+                    && !z.cond.is_readonly()
+                {
+                    to_reset.push((z.start, z.len));
+                }
+                Ok(())
+            }).unwrap_or_else(|e| {
+                die(&format!("{}: error scanning SWR zones before reset: {e}", dev.path.to_string_lossy()))
+            });
+            for (start, len) in to_reset {
+                blkdev::zone_mgmt_fd(fd, bcachefs_kernel::os::zoned::ZoneMgmtOp::Reset, start, len)
+                    .unwrap_or_else(|e| {
+                        die(&format!("{}: error resetting SWR zone at sector {start}: {e}",
+                                     dev.path.to_string_lossy()))
+                    });
+            }
+        }
 
         if dev.sb_offset == Sb::SECTOR as u64 {
             // Zero start of disk
@@ -563,11 +665,12 @@ pub fn check_bucket_size(opts: &OptsGiven, dev: &DevOpts) {
         ));
     }
 
-    if dev.nbuckets < Member::MIN_NBUCKETS as u64 {
+    let min_nbuckets = if dev.zoned { Member::MIN_NBUCKETS_ZONED } else { Member::MIN_NBUCKETS };
+    if dev.nbuckets < min_nbuckets as u64 {
         die(&format!(
             "Not enough buckets: {}, need {} (bucket size {})",
             dev.nbuckets,
-            Member::MIN_NBUCKETS,
+            min_nbuckets,
             bucket_size
         ));
     }

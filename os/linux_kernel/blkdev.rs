@@ -150,6 +150,87 @@ pub fn rotational(bdev: &BlockDevice) -> bool {
     unsafe { c::bch2_bdev_rot(core::ptr::from_ref(bdev).cast_mut()) }
 }
 
+pub fn is_zoned(bdev: &BlockDevice) -> bool {
+    unsafe { c::bch2_bdev_is_zoned(core::ptr::from_ref(bdev).cast_mut()) }
+}
+
+pub fn zone_sectors(bdev: &BlockDevice) -> u64 {
+    unsafe { c::bch2_bdev_zone_sectors(core::ptr::from_ref(bdev).cast_mut()) }
+}
+
+pub fn nr_zones(bdev: &BlockDevice) -> u32 {
+    unsafe { c::bch2_bdev_nr_zones(core::ptr::from_ref(bdev).cast_mut()) }
+}
+
+pub fn max_open_zones(bdev: &BlockDevice) -> u32 {
+    unsafe { c::bch2_bdev_max_open_zones(core::ptr::from_ref(bdev).cast_mut()) }
+}
+
+pub fn max_active_zones(bdev: &BlockDevice) -> u32 {
+    unsafe { c::bch2_bdev_max_active_zones(core::ptr::from_ref(bdev).cast_mut()) }
+}
+
+pub fn max_zone_append_sectors(bdev: &BlockDevice) -> u32 {
+    unsafe { c::bch2_bdev_max_zone_append_sectors(core::ptr::from_ref(bdev).cast_mut()) }
+}
+
+pub fn report_zones<F>(bdev: &BlockDevice, sector: u64, nr_zones: u32, mut cb: F) -> Result<u32, Errno>
+where
+    F: FnMut(crate::os::zoned::ZoneInfo, u32) -> Result<(), Errno>,
+{
+    unsafe extern "C" fn trampoline<F>(
+        start: u64, len: u64, capacity: u64, wp: u64,
+        zone_type: u8, cond: u8, idx: u32, data: *mut c_void,
+    ) -> core::ffi::c_int
+    where
+        F: FnMut(crate::os::zoned::ZoneInfo, u32) -> Result<(), Errno>,
+    {
+        let cb = unsafe { &mut *data.cast::<F>() };
+        let info = crate::os::zoned::ZoneInfo {
+            start,
+            len,
+            capacity,
+            wp,
+            zone_type: crate::os::zoned::ZoneType::from_u8(zone_type),
+            cond: crate::os::zoned::ZoneCond::from_u8(cond),
+        };
+        match cb(info, idx) {
+            Ok(()) => 0,
+            Err(e) => e.to_errno(),
+        }
+    }
+
+    let ret = unsafe {
+        c::bch2_blkdev_report_zones(
+            core::ptr::from_ref(bdev).cast_mut(),
+            sector,
+            nr_zones,
+            Some(trampoline::<F>),
+            core::ptr::from_mut(&mut cb).cast(),
+        )
+    };
+    if ret < 0 {
+        Err(Errno::from_ret(ret as i64).unwrap_or(Errno::EIO))
+    } else {
+        Ok(ret as u32)
+    }
+}
+
+pub fn zone_mgmt(bdev: &BlockDevice, op: crate::os::zoned::ZoneMgmtOp, sector: u64, nr_sectors: u64)
+    -> Result<(), Errno>
+{
+    use crate::os::zoned::ZoneMgmtOp;
+    let req_op = match op {
+        ZoneMgmtOp::Reset  => c::req_op_REQ_OP_ZONE_RESET,
+        ZoneMgmtOp::Finish => c::req_op_REQ_OP_ZONE_FINISH,
+        ZoneMgmtOp::Open   => c::req_op_REQ_OP_ZONE_OPEN,
+        ZoneMgmtOp::Close  => c::req_op_REQ_OP_ZONE_CLOSE,
+    };
+    ret_to_result_void(unsafe {
+        c::bch2_blkdev_zone_mgmt(core::ptr::from_ref(bdev).cast_mut(), req_op, sector, nr_sectors)
+    })
+}
+
 /// Its page cache dropped: invalidate_bdev().
 pub fn invalidate(bdev: &BlockDevice) {
     unsafe { c::invalidate_bdev(core::ptr::from_ref(bdev).cast_mut()) }

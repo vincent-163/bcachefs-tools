@@ -181,6 +181,192 @@ pub fn rotational(bdev: &BlockDevice) -> bool {
     is_rotational(bdev.fd())
 }
 
+// ── Zoned Block Device ioctls ────────────────────────────────────────────
+
+/* BLKGETZONESZ: _IOR(0x12, 132, u32) */
+type BlkGetZoneSz = rustix::ioctl::Getter<{ rustix::ioctl::opcode::read::<u32>(0x12, 132) }, u32>;
+/* BLKGETNRZONES: _IOR(0x12, 133, u32) */
+type BlkGetNrZones = rustix::ioctl::Getter<{ rustix::ioctl::opcode::read::<u32>(0x12, 133) }, u32>;
+
+const BLKREPORTZONE_REQ: libc::c_ulong = 0xc010_1282; // _IOWR(0x12, 130, struct blk_zone_report)
+const BLKRESETZONE_REQ:  libc::c_ulong = 0x4010_1283; // _IOW(0x12, 131, struct blk_zone_range)
+const BLKOPENZONE_REQ:   libc::c_ulong = 0x4010_1286; // _IOW(0x12, 134, struct blk_zone_range)
+const BLKCLOSEZONE_REQ:  libc::c_ulong = 0x4010_1287; // _IOW(0x12, 135, struct blk_zone_range)
+const BLKFINISHZONE_REQ: libc::c_ulong = 0x4010_1288; // _IOW(0x12, 136, struct blk_zone_range)
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawBlkZone {
+    start: u64,
+    len: u64,
+    wp: u64,
+    zone_type: u8,
+    cond: u8,
+    non_seq: u8,
+    reset: u8,
+    resv: [u8; 4],
+    capacity: u64,
+    reserved: [u8; 24],
+}
+
+#[repr(C)]
+struct RawBlkZoneReportHeader {
+    sector: u64,
+    nr_zones: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct RawBlkZoneRange {
+    sector: u64,
+    nr_sectors: u64,
+}
+
+pub fn zone_sectors_fd(fd: BorrowedFd<'_>) -> u64 {
+    if !rustix::fs::fstat(fd).is_ok_and(|st| is_blk(&st)) {
+        return 0;
+    }
+    unsafe { rustix::ioctl::ioctl(fd, BlkGetZoneSz::new()) }.map(u64::from).unwrap_or(0)
+}
+
+pub fn is_zoned_fd(fd: BorrowedFd<'_>) -> bool {
+    zone_sectors_fd(fd) != 0
+}
+
+pub fn nr_zones_fd(fd: BorrowedFd<'_>) -> u32 {
+    if !is_zoned_fd(fd) {
+        return 0;
+    }
+    unsafe { rustix::ioctl::ioctl(fd, BlkGetNrZones::new()) }.unwrap_or(0)
+}
+
+fn read_sysfs_queue_u32(fd: BorrowedFd<'_>, attr: &str) -> u32 {
+    let Ok(st) = rustix::fs::fstat(fd) else { return 0; };
+    if !is_blk(&st) {
+        return 0;
+    }
+    let maj = rustix::fs::major(st.st_rdev);
+    let min = rustix::fs::minor(st.st_rdev);
+    let path = format!("/sys/dev/block/{maj}:{min}/queue/{attr}");
+    std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+pub fn max_open_zones_fd(fd: BorrowedFd<'_>) -> u32 {
+    read_sysfs_queue_u32(fd, "max_open_zones")
+}
+
+pub fn max_active_zones_fd(fd: BorrowedFd<'_>) -> u32 {
+    read_sysfs_queue_u32(fd, "max_active_zones")
+}
+
+pub fn report_zones_fd<F>(fd: BorrowedFd<'_>, mut sector: u64, nr_zones: u32, mut cb: F) -> Result<u32, Errno>
+where
+    F: FnMut(crate::os::zoned::ZoneInfo, u32) -> Result<(), Errno>,
+{
+    const BATCH: usize = 256;
+    let total = if nr_zones == 0 { nr_zones_fd(fd) } else { nr_zones };
+    if total == 0 {
+        return Ok(0);
+    }
+
+    let hdr_size = core::mem::size_of::<RawBlkZoneReportHeader>();
+    let zone_size = core::mem::size_of::<RawBlkZone>();
+    let mut buf = vec![0u8; hdr_size + BATCH * zone_size];
+    let mut reported: u32 = 0;
+
+    while reported < total {
+        let want = ((total - reported) as usize).min(BATCH) as u32;
+        unsafe {
+            let hdr = buf.as_mut_ptr().cast::<RawBlkZoneReportHeader>();
+            (*hdr).sector = sector;
+            (*hdr).nr_zones = want;
+            (*hdr).flags = 0;
+            if libc::ioctl(fd.as_raw_fd(), BLKREPORTZONE_REQ as _, buf.as_mut_ptr()) < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(c::EIO as i32);
+                return Err(Errno::new(err).unwrap_or(Errno::EIO));
+            }
+            let got = (*hdr).nr_zones;
+            if got == 0 {
+                break;
+            }
+            let zones = buf.as_ptr().add(hdr_size).cast::<RawBlkZone>();
+            for i in 0..got as usize {
+                let z = *zones.add(i);
+                let cap = if z.capacity != 0 { z.capacity } else { z.len };
+                let info = crate::os::zoned::ZoneInfo {
+                    start: z.start,
+                    len: z.len,
+                    capacity: cap,
+                    wp: z.wp,
+                    zone_type: crate::os::zoned::ZoneType::from_u8(z.zone_type),
+                    cond: crate::os::zoned::ZoneCond::from_u8(z.cond),
+                };
+                cb(info, reported)?;
+                sector = z.start + z.len;
+                reported += 1;
+            }
+        }
+    }
+    Ok(reported)
+}
+
+pub fn zone_mgmt_fd(fd: BorrowedFd<'_>, op: crate::os::zoned::ZoneMgmtOp, sector: u64, nr_sectors: u64)
+    -> Result<(), Errno>
+{
+    use crate::os::zoned::ZoneMgmtOp;
+    let req = match op {
+        ZoneMgmtOp::Reset  => BLKRESETZONE_REQ,
+        ZoneMgmtOp::Finish => BLKFINISHZONE_REQ,
+        ZoneMgmtOp::Open   => BLKOPENZONE_REQ,
+        ZoneMgmtOp::Close  => BLKCLOSEZONE_REQ,
+    };
+    let range = RawBlkZoneRange { sector, nr_sectors };
+    let ret = unsafe { libc::ioctl(fd.as_raw_fd(), req as _, &range) };
+    if ret < 0 {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(c::EIO as i32);
+        Err(Errno::new(err).unwrap_or(Errno::EIO))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn is_zoned(bdev: &BlockDevice) -> bool {
+    is_zoned_fd(bdev.fd())
+}
+
+pub fn zone_sectors(bdev: &BlockDevice) -> u64 {
+    zone_sectors_fd(bdev.fd())
+}
+
+pub fn nr_zones(bdev: &BlockDevice) -> u32 {
+    nr_zones_fd(bdev.fd())
+}
+
+pub fn max_open_zones(bdev: &BlockDevice) -> u32 {
+    max_open_zones_fd(bdev.fd())
+}
+
+pub fn max_active_zones(bdev: &BlockDevice) -> u32 {
+    max_active_zones_fd(bdev.fd())
+}
+
+pub fn max_zone_append_sectors(_bdev: &BlockDevice) -> u32 {
+    0
+}
+
+pub fn report_zones<F>(bdev: &BlockDevice, sector: u64, nr_zones: u32, cb: F) -> Result<u32, Errno>
+where
+    F: FnMut(crate::os::zoned::ZoneInfo, u32) -> Result<(), Errno>,
+{
+    report_zones_fd(bdev.fd(), sector, nr_zones, cb)
+}
+
+pub fn zone_mgmt(bdev: &BlockDevice, op: crate::os::zoned::ZoneMgmtOp, sector: u64, nr_sectors: u64)
+    -> Result<(), Errno>
+{
+    zone_mgmt_fd(bdev.fd(), op, sector, nr_sectors)
+}
+
 /// Its page cache dropped: userspace has none.
 pub fn invalidate(_bdev: &BlockDevice) {}
 
@@ -311,6 +497,15 @@ unsafe fn submit_ring(r: &Ring, bio: *mut c::bio) {
     let b = unsafe { &mut *bio };
     let fd = types::Fd(unsafe { bio_bdev(b) }.expect("a bio submitted with no device").fd().as_raw_fd());
     let op = b.bi_opf & ((1 << c::REQ_OP_BITS) - 1);
+    if matches!(op,
+        c::req_op_REQ_OP_ZONE_RESET |
+        c::req_op_REQ_OP_ZONE_FINISH |
+        c::req_op_REQ_OP_ZONE_OPEN |
+        c::req_op_REQ_OP_ZONE_CLOSE
+    ) {
+        unsafe { submit_sync(bio) };
+        return;
+    }
     let offset = b.bi_iter.bi_sector << 9;
     let iov = iovecs(b);
 
@@ -431,6 +626,22 @@ unsafe fn submit_sync(bio: *mut c::bio) {
             rustix::fs::fallocate(fd, rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE,
                                   offset, b.bi_iter.bi_size.into())
                 .map_or_else(|e| -e.raw_os_error(), |()| 0),
+        c::req_op_REQ_OP_ZONE_RESET |
+        c::req_op_REQ_OP_ZONE_FINISH |
+        c::req_op_REQ_OP_ZONE_OPEN |
+        c::req_op_REQ_OP_ZONE_CLOSE => {
+            use crate::os::zoned::ZoneMgmtOp;
+            let zop = match op {
+                c::req_op_REQ_OP_ZONE_RESET  => ZoneMgmtOp::Reset,
+                c::req_op_REQ_OP_ZONE_FINISH => ZoneMgmtOp::Finish,
+                c::req_op_REQ_OP_ZONE_OPEN   => ZoneMgmtOp::Open,
+                c::req_op_REQ_OP_ZONE_CLOSE  => ZoneMgmtOp::Close,
+                _ => unreachable!(),
+            };
+            let zsz = zone_sectors_fd(fd);
+            let nr = if b.bi_iter.bi_size != 0 { (b.bi_iter.bi_size >> 9) as u64 } else { zsz };
+            zone_mgmt_fd(fd, zop, b.bi_iter.bi_sector, nr).map_or_else(|e| e.to_errno(), |()| 0)
+        }
         _ => panic!("submit_bio(): a bio of op {op}"),
     };
 

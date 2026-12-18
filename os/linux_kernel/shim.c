@@ -339,6 +339,98 @@ bool bch2_bdev_rot(struct block_device *bdev)
 	return bdev_rot(bdev);
 }
 
+bool bch2_bdev_is_zoned(struct block_device *bdev)
+{
+#ifdef CONFIG_BLK_DEV_ZONED
+	return bdev_is_zoned(bdev);
+#else
+	return false;
+#endif
+}
+
+u64 bch2_bdev_zone_sectors(struct block_device *bdev)
+{
+#ifdef CONFIG_BLK_DEV_ZONED
+	return bdev_zone_sectors(bdev);
+#else
+	return 0;
+#endif
+}
+
+u32 bch2_bdev_nr_zones(struct block_device *bdev)
+{
+#ifdef CONFIG_BLK_DEV_ZONED
+	return bdev_nr_zones(bdev);
+#else
+	return 0;
+#endif
+}
+
+u32 bch2_bdev_max_open_zones(struct block_device *bdev)
+{
+#ifdef CONFIG_BLK_DEV_ZONED
+	return bdev_max_open_zones(bdev);
+#else
+	return 0;
+#endif
+}
+
+u32 bch2_bdev_max_active_zones(struct block_device *bdev)
+{
+#ifdef CONFIG_BLK_DEV_ZONED
+	return bdev_max_active_zones(bdev);
+#else
+	return 0;
+#endif
+}
+
+u32 bch2_bdev_max_zone_append_sectors(struct block_device *bdev)
+{
+#ifdef CONFIG_BLK_DEV_ZONED
+	return bdev_max_zone_append_sectors(bdev);
+#else
+	return 0;
+#endif
+}
+
+#ifdef CONFIG_BLK_DEV_ZONED
+struct bch2_report_zones_ctx {
+	bch2_report_zone_cb cb;
+	void *data;
+};
+
+static int bch2_report_zones_trampoline(struct blk_zone *zone, unsigned int idx, void *data)
+{
+	struct bch2_report_zones_ctx *ctx = data;
+	u64 cap = zone->capacity ? zone->capacity : zone->len;
+
+	return ctx->cb(zone->start, zone->len, cap, zone->wp,
+		       zone->type, zone->cond, idx, ctx->data);
+}
+#endif
+
+int bch2_blkdev_report_zones(struct block_device *bdev, u64 sector, u32 nr_zones,
+			     bch2_report_zone_cb cb, void *data)
+{
+#ifdef CONFIG_BLK_DEV_ZONED
+	struct bch2_report_zones_ctx ctx = { .cb = cb, .data = data };
+
+	return blkdev_report_zones(bdev, sector, nr_zones,
+				   bch2_report_zones_trampoline, &ctx);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+int bch2_blkdev_zone_mgmt(struct block_device *bdev, u32 op, u64 sector, u64 nr_sectors)
+{
+#ifdef CONFIG_BLK_DEV_ZONED
+	return blkdev_zone_mgmt(bdev, (enum req_op)op, sector, nr_sectors);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
 /* For os/linux_kernel/workqueue.rs: alloc_workqueue() is a macro, its name a format */
 struct workqueue_struct *bch2_alloc_workqueue(const char *name, unsigned flags, int max_active)
 {

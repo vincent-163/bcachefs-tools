@@ -53,3 +53,5 @@ pub mod unicode;
 // The struct, which InodeInfo lays out; userspace has no VFS for it
 #[path = "../vfs_inode.rs"]
 pub mod vfs_inode;
+#[path = "../zoned.rs"]
+pub mod zoned;
