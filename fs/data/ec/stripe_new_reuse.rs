@@ -17,18 +17,21 @@
 //! A repair's rebuild (repair.rs) reuses the stripe it replaces the same way,
 //! carrying or moving every data block it can.
 
+use crate::alloc::disk_groups::ChosenDomains;
 use crate::btree::bkey::{pos, BkeySC, BkeyV};
 use crate::btree::iter::{BtreeIter, BtreeIterFlags, CommitFlags, TransAttempt, UpdateTriggerFlags};
 use crate::util::errno::Errno;
 use crate::data::ec::format::Stripe;
 use crate::data::ec::buf::StripeBuf;
+use crate::data::ec::head::ec_dev_tier;
 use crate::data::ec::open::{OpenStripe, StripeClaim};
 use crate::data::ec::repair::StripeBlocks;
 use crate::data::ec::stripe::{stripe_reuse_lru, StripeBlockMask, StripeKey, STRIPE_LRU_POS_EMPTY};
 use crate::data::ec::stripe_new::{Internal, Slot};
 use crate::errcode::{Errcode, BchError};
 use crate::fs::Fs;
-use crate::util::{alloc::{kbox_into_inner, kbox_pin_init, KBox}, vstructs::Validated};
+use crate::init::dev::DevsMask;
+use crate::util::{alloc::{kbox_into_inner, kbox_pin_init, KBox}, rcu::read_lock, vstructs::Validated};
 use core::ops::ControlFlow;
 use core::pin::Pin;
 use pin_init::{init, Init};
@@ -88,7 +91,9 @@ impl Reuse {
 
 // ── Finding one ───────────────────────────────────────────────────────────
 
-fn may_reuse_stripe(s: &Internal, old: &Stripe<Validated>, b: StripeBlocks) -> bool {
+const STRIPE_REUSE_SCAN_MAX: u32 = 64;
+
+fn may_reuse_stripe(fs: &Fs, s: &Internal, old: &Stripe<Validated>, b: StripeBlocks, require_empty: bool) -> bool {
     let new = s.new_stripe.stripe().v();
     if old.disk_label != new.disk_label ||
        old.bits.algorithm() != new.bits.algorithm() ||
@@ -97,19 +102,50 @@ fn may_reuse_stripe(s: &Internal, old: &Stripe<Validated>, b: StripeBlocks) -> b
         return false;
     }
 
-    let mut devs = s.devs;
-    for i in (b.live & !b.bad).iter_ones() {
-        devs.set(old.block_ptrs()[i].dev().into(), false);
+    // Under space pressure, only reuse stripes with actual empty slots to reclaim
+    // space rather than rewriting full narrow stripes onto fuller disks.
+    if require_empty && old.data_blocks_empty().unwrap_or(0) == 0 {
+        return false;
     }
 
-    (b.live.count_ones() as u32) < new.nr_data() && devs.count_ones() > new.nr_redundant.into()
+    let nr_live = b.live.count_ones() as u32;
+    if nr_live >= new.nr_data() {
+        return false;
+    }
+
+    let mut carried = DevsMask::default();
+    for i in (b.live & !b.bad).iter_ones() {
+        carried.set(old.block_ptrs()[i].dev().into(), true);
+    }
+
+    let nr_moving = (b.live & b.bad).count_ones() as u32;
+    let need_new = nr_moving + u32::from(new.nr_redundant) + u32::from(nr_moving == 0);
+
+    let mut usable = DevsMask::default();
+    {
+        let rcu = read_lock();
+        let chosen = ChosenDomains::new(fs, &carried, &rcu);
+        for d in (s.devs & !carried).iter_ones() {
+            if chosen.key(fs, d, &rcu) != 0 {
+                continue;
+            }
+            if let Some(ca) = fs.dev_rcu(d as u32, &rcu) {
+                let usage = ca.usage_read_fast();
+                if ec_dev_tier(fs, ca, &usage) != 0 {
+                    usable.set(d, true);
+                }
+            }
+        }
+    }
+
+    fs.target_nr_domains(&usable) >= need_new
 }
 
 /// Stripe @idx opened as @s's Reuse, if @s may be packed into it. None if it's
 /// gone or changed (the lru races with the write buffer) or open already. An
 /// empty one that isn't open is deleted - a commit, restarting the caller's
 /// walk.
-fn get_old_stripe(t: &TransAttempt<'_, '_>, s: &mut Internal, idx: u64)
+fn get_old_stripe(t: &TransAttempt<'_, '_>, s: &mut Internal, idx: u64, require_empty: bool)
     -> Result<Option<StripeBlocks>, BchError>
 {
     let fs = t.fs();
@@ -132,7 +168,7 @@ fn get_old_stripe(t: &TransAttempt<'_, '_>, s: &mut Internal, idx: u64)
     }
 
     let b = StripeBlocks::get(fs, old)?;
-    if !may_reuse_stripe(s, v, b) {
+    if !may_reuse_stripe(fs, s, v, b, require_empty) {
         return Ok(None);
     }
     let Some(h) = OpenStripe::tryget_existing(t, iter)? else { return Ok(None) };
@@ -178,17 +214,22 @@ pub(crate) fn init_new_stripe_from_old(s: &mut Internal, carry: StripeBlockMask,
     }
 }
 
-fn stripe_reuse(t: &TransAttempt<'_, '_>, s: &mut Internal) -> Result<(), BchError> {
+fn stripe_reuse(t: &TransAttempt<'_, '_>, s: &mut Internal, require_empty: bool) -> Result<(), BchError> {
     let fs = t.fs();
     let Some(lru) = stripe_reuse_lru(s.new_stripe.stripe().v()) else {
         return fs.throw(Errcode::stripe_alloc_blocked);
     };
     let mut iter = BtreeIter::new(t, Btree::lru, lru.start().to_bpos(), BtreeIterFlags::empty());
+    let mut scanned = 0u32;
     let found = iter.for_each_max_norestart(t, lru.end().to_bpos(), |_, k| {
-        Ok(match get_old_stripe(t, s, k.k.p.offset)? {
-            Some(b) => ControlFlow::Break(Some(b)),
-            None    => ControlFlow::Continue(()),
-        })
+        if let Some(b) = get_old_stripe(t, s, k.k.p.offset, require_empty)? {
+            return Ok(ControlFlow::Break(Some(b)));
+        }
+        scanned += 1;
+        if scanned >= STRIPE_REUSE_SCAN_MAX {
+            return Ok(ControlFlow::Break(None));
+        }
+        Ok(ControlFlow::Continue(()))
     })?;
 
     let b = fs.require(found, Errcode::stripe_alloc_blocked)?;
@@ -198,8 +239,8 @@ fn stripe_reuse(t: &TransAttempt<'_, '_>, s: &mut Internal) -> Result<(), BchErr
 
 /// Reuse is an optimization: only errors that mean allocating can't work
 /// either are returned.
-pub(crate) fn try_stripe_reuse(t: &TransAttempt<'_, '_>, s: &mut Internal) -> Result<(), BchError> {
-    match stripe_reuse(t, s) {
+pub(crate) fn try_stripe_reuse(t: &TransAttempt<'_, '_>, s: &mut Internal, require_empty: bool) -> Result<(), BchError> {
+    match stripe_reuse(t, s, require_empty) {
         Err(e) if e.is_restart() || e.matches(Errno::EROFS) => Err(e),
         _ => Ok(()),
     }
