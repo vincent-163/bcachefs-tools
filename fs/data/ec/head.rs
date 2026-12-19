@@ -14,8 +14,12 @@ use crate::fs::{Dev, FsFlag, Fs};
 use crate::alloc::{disk_groups::Target, disk_groups_format::TargetEncoded};
 use crate::alloc::foreground::{AllocWait, Blocked, OpenBucket, AllocRequest, Watermark};
 use crate::btree::{bkey::BkeyV, iter::TransAttempt};
+use crate::alloc::buckets::DevUsage;
 use crate::alloc::dev_select::DevStripeState;
+use crate::data::write::WriteFlags;
+use crate::data_structures::array_vec::ArrayVec;
 use crate::init::dev::DevsMask;
+use crate::sb::members_format::MEMBERS_MAX;
 use crate::data::ec::buf::MemWait;
 use crate::data::ec::stripe_new::{self, Internal, Slot, StripeBlock, StripeNew, StripeNewBox};
 use crate::data::ec::stripe_new_blocks::stripe_alloc_or_reuse;
@@ -42,11 +46,14 @@ pub struct EcDevStripeState {
 
 keyed_by!(EcDevStripeState, |s| &s.disk_label => u32);
 
+const EC_DRR_SCALE: i32 = 1 << 20;
+
 #[repr(C)]
 #[derive(Clone, Copy, MaybeZeroable)]
 pub struct DevStripes {
     pub block_stripe: DevStripeState,
     pub parity_stripe: DevStripeState,
+    pub drr_credit: [i32; MEMBERS_MAX as usize],
 }
 
 /*
@@ -376,24 +383,152 @@ pub(crate) fn dev_stripe_state_get(fs: &Fs, disk_label: u32) -> Result<&EcDevStr
     }? BchError))
 }
 
-/// As wide as @h's devices allow, and capped by failure domains: one block per
-/// domain is a hard requirement.
-fn alloc_for_head(fs: &Fs, h: &EcStripeHead, g: &mut HeadGuard<'_>, max_data_blocks: u32)
+/// Allocation health tier for EC device selection:
+/// 2 = healthy (above stripe watermark or normal+cached, not pressured by copygc)
+/// 1 = fallback (above normal watermark or reclaimable cached buckets)
+/// 0 = full / unusable right now
+pub(crate) fn ec_dev_tier(fs: &Fs, ca: &Dev, usage: &DevUsage) -> u8 {
+    let avail_stripe = ca.free_buckets_at(usage, Watermark::stripe);
+    let avail_normal = ca.free_buckets_at(usage, Watermark::normal);
+    let cached = usage.buckets[DataType::cached];
+    let wants_space = fs.copygc.wants_space.get().test(ca.dev_idx.into());
+
+    if (avail_stripe != 0 || (avail_normal != 0 && cached != 0)) && !wants_space {
+        2
+    } else if avail_normal != 0 || ca.should_invalidate_buckets(usage) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Water-filling deterministic DRR device and width selector for new EC stripes.
+///
+/// Filters out full/pressured disks via two-tier health gating (tier 2 healthy
+/// first, falling back to tier 1 only if fewer than redundancy + 2 distinct
+/// failure domains are healthy), then accumulates normalized credit proportional
+/// to each disk's effective free space (free + reclaimable cached). Homogeneous
+/// pools within ~3% of max_free always reach full width; heterogeneous pools
+/// automatically adapt width and skip ratio so all disks fill proportionally.
+fn ec_select_stripe_devs(fs: &Fs, devs: &DevsMask, redundancy: u32, max_data_blocks: u32,
+                         credit: &mut [i32; MEMBERS_MAX as usize]) -> Option<(DevsMask, u32)> {
+    let min_blocks = redundancy + 2;
+    let max_blocks = if max_data_blocks != 0 {
+        (max_data_blocks + redundancy).min(BKEY_PTRS_MAX)
+    } else {
+        BKEY_PTRS_MAX
+    };
+
+    let mut tier2 = DevsMask::default();
+    let mut tier1 = DevsMask::default();
+    {
+        let rcu = read_lock();
+        for d in devs.iter_ones() {
+            let Some(ca) = fs.dev_rcu(d as u32, &rcu) else { continue };
+            let usage = ca.usage_read_fast();
+            let tier = ec_dev_tier(fs, ca, &usage);
+            if tier >= 2 {
+                tier2.set(d, true);
+                tier1.set(d, true);
+            } else if tier == 1 {
+                tier1.set(d, true);
+                if ca.free_buckets_at(&usage, Watermark::normal) == 0 &&
+                   ca.should_invalidate_buckets(&usage) != 0 {
+                    ca.do_invalidates();
+                }
+            }
+        }
+    }
+
+    let eligible = if fs.target_nr_domains(&tier2) >= min_blocks {
+        tier2
+    } else if fs.target_nr_domains(&tier1) >= min_blocks {
+        tier1
+    } else {
+        return None;
+    };
+
+    let mut selected = DevsMask::default();
+    let mut nr_selected = 0u32;
+    {
+        let rcu = read_lock();
+        let mut max_free = 1u64;
+        for d in eligible.iter_ones() {
+            if let Some(ca) = fs.dev_rcu(d as u32, &rcu) {
+                let usage = ca.usage_read_fast();
+                max_free = max_free.max(ca.effective_free_buckets(&usage, Watermark::normal));
+            }
+        }
+
+        for d in 0..MEMBERS_MAX as usize {
+            if !eligible[d] {
+                credit[d] = 0;
+                continue;
+            }
+            let eff = fs.dev_rcu(d as u32, &rcu).map_or(1, |ca| {
+                let usage = ca.usage_read_fast();
+                ca.effective_free_buckets(&usage, Watermark::normal).max(1)
+            });
+            // ~3% deadband prevents bucket-level jitter from narrowing homogeneous pools
+            let inc = if eff.saturating_mul(32) >= max_free.saturating_mul(31) {
+                EC_DRR_SCALE
+            } else {
+                ((u128::from(eff) * u128::from(EC_DRR_SCALE as u32)) / u128::from(max_free))
+                    .clamp(1, EC_DRR_SCALE as u128) as i32
+            };
+            credit[d] = credit[d].saturating_add(inc).min(2 * EC_DRR_SCALE);
+        }
+
+        let mut used_domains = ArrayVec::<u16, { BKEY_PTRS_MAX as usize }>::new();
+        while nr_selected < max_blocks {
+            let mut best: Option<(usize, i32, u64, u16)> = None;
+            for d in (eligible & !selected).iter_ones() {
+                let domain = fs.dev_failure_domain(d, &rcu);
+                if domain != 0 && used_domains.contains(&domain) {
+                    continue;
+                }
+                let c = credit[d];
+                let eff = fs.dev_rcu(d as u32, &rcu).map_or(0, |ca| {
+                    let usage = ca.usage_read_fast();
+                    ca.effective_free_buckets(&usage, Watermark::normal)
+                });
+                if best.is_none_or(|(_, bc, be, _)| (c, eff) > (bc, be)) {
+                    best = Some((d, c, eff, domain));
+                }
+            }
+            let Some((best_d, best_c, _, best_domain)) = best else { break };
+            if nr_selected >= min_blocks && best_c < EC_DRR_SCALE {
+                break;
+            }
+            selected.set(best_d, true);
+            if best_domain != 0 {
+                used_domains.push(best_domain);
+            }
+            nr_selected += 1;
+        }
+    }
+
+    if nr_selected < min_blocks {
+        return None;
+    }
+
+    for d in selected.iter_ones() {
+        credit[d] = (credit[d] - EC_DRR_SCALE).max(-EC_DRR_SCALE);
+    }
+    Some((selected, nr_selected - redundancy))
+}
+
+fn alloc_for_head(fs: &Fs, h: &EcStripeHead, g: &mut HeadGuard<'_>,
+                  stripe_devs: DevsMask, nr_data: u32)
     -> Result<StripeNewBox, BchError>
 {
-    let active = g.devs.nr_active.min(BKEY_PTRS_MAX);
-    let nr_data = (active - h.key.redundancy).min(if max_data_blocks != 0 { max_data_blocks } else { !0 });
-
-    // insufficiency was checked: at least redundancy + 2 domains
-    let nr_domains = fs.target_nr_domains(&g.devs.mask);
-    let nr_data = nr_data.min(nr_domains - h.key.redundancy);
-
     let failed = || {
         fs.log().err(message!("failed to allocate new stripe"));
         fs.err(Errcode::ENOMEM_ec_new_stripe_alloc)
     };
     fs.ec.new_stripes.lock().reserve().map_err(|_| failed())?;
-    let s = StripeNew::alloc(fs, g.devs.mask, h.key.watermark, h.key.disk_label, h.key.algo, nr_data, h.key.redundancy, g.devs.blocksize)
+    let s = StripeNew::alloc(fs, stripe_devs, h.key.watermark, h.key.disk_label, h.key.algo,
+                             nr_data, h.key.redundancy, g.devs.blocksize)
         .map_err(|_| {
             stripe_new::release_held(fs);
             failed()
@@ -438,15 +573,54 @@ fn claim_block(s: &StripeNew, i: &mut Internal, idx: usize) -> OpenBucket {
 fn head_stage(t: &TransAttempt<'_, '_>, req: &mut AllocRequest, h: &EcStripeHead, g: &mut HeadGuard<'_>,
               wp_stripe: Option<&mut DevStripeState>) -> Result<Option<OpenBucket>, BchError> {
     let fs = t.fs();
+    let dev_stripe = dev_stripe_state_get(fs, h.key.disk_label)?;
     if g.s.is_none() {
-        let s = alloc_for_head(fs, h, g, req.ec_max_data_blocks.into())?;
+        let picked = {
+            let mut ds = dev_stripe.lock.lock_trans(t)?;
+            ec_select_stripe_devs(fs, &g.devs.mask, h.key.redundancy,
+                                  req.ec_max_data_blocks.into(), &mut ds.drr_credit)
+        };
+        let (stripe_devs, nr_data) = match picked {
+            Some(v) => v,
+            None => {
+                // Kick copygc/discards on full disks; non-blocking callers fail fast
+                // instead of spinning on doomed bucket allocations.
+                let mark = fs.mark_lock().read();
+                let rcu = read_lock();
+                for ca in fs.devs_rcu_in(g.devs.mask.iter_ones(), &rcu) {
+                    let usage = ca.usage_read_fast();
+                    let _ = ca.space_coming(&usage, &mark);
+                }
+                drop(rcu);
+                drop(mark);
+
+                if req.flags.contains(WriteFlags::alloc_nowait) || matches!(req.wait, AllocWait::Never) {
+                    return fs.throw(Errcode::stripe_insufficient_devices);
+                }
+                let active = g.devs.nr_active.min(BKEY_PTRS_MAX);
+                let nr_data = (active - h.key.redundancy)
+                    .min(if req.ec_max_data_blocks != 0 { req.ec_max_data_blocks.into() } else { !0 })
+                    .min(fs.target_nr_domains(&g.devs.mask) - h.key.redundancy);
+                (g.devs.mask, nr_data)
+            }
+        };
+        let s = alloc_for_head(fs, h, g, stripe_devs, nr_data)?;
         g.s = Some(s);
     }
 
     let s = g.s.as_deref().expect("the head's stripe, just made");
     let mut i = s.lock();
     if !i.allocated {
-        stripe_alloc_or_reuse(t, req, dev_stripe_state_get(t.fs(), h.key.disk_label)?, &mut i)?;
+        if let Err(e) = stripe_alloc_or_reuse(t, req, dev_stripe, &mut i) {
+            // Release stale unallocated stripe so the next attempt re-evaluates healthy devices
+            if !e.is_restart() {
+                drop(i);
+                if let Some(s) = g.s.take() {
+                    stripe_new::discard_held(fs, s);
+                }
+            }
+            return Err(e);
+        }
 
         fs.event_inc_trace(events::stripe_alloc, |out| {
             prt!(out, "\nnew: {}", i.new_stripe.stripe().to_text(fs));

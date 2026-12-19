@@ -122,9 +122,9 @@ impl DevStripeState {
     }
 
     /// An allocation from @ca, its usage @usage: its hand advanced by the
-    /// inverse of its free space.
+    /// inverse of its effective free space (including reclaimable cached buckets).
     pub fn increment(&mut self, ca: &Dev, usage: &DevUsage) {
-        let free = ca.free_buckets_at(usage, Watermark::normal);
+        let free = ca.effective_free_buckets(usage, Watermark::normal);
         let v = &mut self.next_alloc[usize::from(ca.dev_idx)];
 
         *v = v.saturating_add(if free != 0 { HAND_INV / free } else { HAND_INV });
