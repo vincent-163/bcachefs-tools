@@ -563,6 +563,7 @@ impl<'a, 'f> Walker<'a, 'f> {
                              e.matches(err::snapshot) ||
                              e.matches(err::data_update_fail_no_snapshot) ||
                              e.matches(err::data_update_fail_in_flight) ||
+                             e.matches(err::ec_alloc_failed_transient) ||
                              e.matches(err::freelist_empty) ||
                              e.matches(err::open_buckets_empty)),
                            fs, "unhandled error from move_extent: {e}");
@@ -658,6 +659,9 @@ fn phys_dev(fs: &Fs, phase: &Phase, dev: u32) -> Result<(), BchError> {
     let mut work_pos = Bbpos { btree: phase.btree, pos: pos(dev.into(), 0) };
     let running = || ctxt.ratelimit().is_ok() && fs.reconcile_enabled() && !fs.flags.get(FsFlag::going_ro);
 
+    let (freelist, copygc) = (&fs.allocator.freelist_events, &fs.copygc);
+    let mut copygc_runs = copygc.run_count.get();
+
     while running() {
         let trans = ctxt.trans();
 
@@ -667,8 +671,25 @@ fn phys_dev(fs: &Fs, phase: &Phase, dev: u32) -> Result<(), BchError> {
         }
 
         let work = Bbpos { btree: work_pos.btree, pos: p };
-        if trans.lockrestart_do(|t| walker.extent_phys(t, work)).is_err() {
-            break;
+        loop {
+            let freed = freelist.snapshot();
+            match trans.lockrestart_do(|t| walker.extent_phys(t, work)) {
+                Ok(()) => break,
+                Err(e) if e.matches(err::data_update_fail_space_coming) => {
+                    trans.unlock_long();
+                    if e.matches(err::data_update_fail_space_coming_discard) {
+                        fs.discards_await();
+                    }
+                    fs.reconcile.thread.sleep_until_on_either(freelist, &copygc.run_done, || {
+                        freelist.snapshot() != freed || copygc.run_count.get() != copygc_runs || !running()
+                    });
+                    copygc_runs = copygc.run_count.get();
+                    if !running() {
+                        return Ok(());
+                    }
+                }
+                Err(_) => return Ok(()),
+            }
         }
     }
     Ok(())
@@ -879,19 +900,29 @@ impl<'f> Reconciler<'f, '_> {
         self.ctxt.flush_all();
         set_status(fs, Status::Running { phase: None, pos: POS_MIN });
 
+        let progress_snap = || -> u64 {
+            use crate::sb::counters_format::PersistentCounter as C;
+            fs.counter_read(C::data_update)
+                .wrapping_add(fs.counter_read(C::data_update_no_io))
+                .wrapping_add(fs.counter_read(C::reconcile_set_pending))
+                .wrapping_add(fs.counter_read(C::reconcile_stripe))
+                .wrapping_add(fs.counter_read(C::reconcile_btree))
+        };
+        let before_progress = progress_snap();
+
         let ret = self.phases(&mut p);
+
+        self.ctxt.flush_all();
+        let made_progress = p.sectors_scanned != 0 || progress_snap() != before_progress;
 
         // Data that moved this pass - converted to EC, say - may have freed
         // the space a parked stripe needs. Parked stripes were skipped, so
         // this is never their own retries feeding each other
-        if work_stats.sectors_moved() != 0 {
+        if work_stats.sectors_moved() != 0 && made_progress {
             fs.stripes_unpark();
         }
 
-        if ret.is_ok() && !self.me.should_stop() && work_stats.sectors_seen() == 0 &&
-            p.sectors_scanned == 0 && !self.me.kicked_since(p.kick)
-        {
-            self.ctxt.flush_all();
+        if ret.is_ok() && !self.me.should_stop() && !made_progress && !self.me.kicked_since(p.kick) {
             self.ctxt.trans().unlock_long();
             wait(fs, self.me, p.kick);
         }
