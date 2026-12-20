@@ -54,6 +54,9 @@ pub struct DevStripes {
     pub block_stripe: DevStripeState,
     pub parity_stripe: DevStripeState,
     pub drr_credit: [i32; MEMBERS_MAX as usize],
+    pub parity_allocs: [u32; MEMBERS_MAX as usize],
+    pub stripe_allocs: [u32; MEMBERS_MAX as usize],
+    pub parity_cursor: u32,
 }
 
 /*
@@ -223,6 +226,7 @@ impl Fs {
             // not rw_durability(): a device leaves that going offline
             if mi.state == MemberState::rw &&
                mi.durability != 0 &&
+               !ca.is_zoned() &&
                mi.data_allowed.contains(DataType::user.into()) &&
                u32::from(mi.bucket_size) == blocksize
             {

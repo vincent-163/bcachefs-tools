@@ -7,6 +7,7 @@ pub mod format;
 pub mod head;
 pub mod io;
 pub mod open;
+pub mod rebalance;
 pub mod repair;
 pub mod stripe;
 pub mod stripe_new;
@@ -28,6 +29,7 @@ use cstruct_macros::{placed, MaybeZeroable, Init, TypeInfo};
 use pin_init::pin_data;
 use delete::delete_empty_stripes;
 use io::EcBio;
+use rebalance::{ec_rebalance_work, EcRebalanceStats};
 use stripe_new::NewStripes;
 
 #[placed(Fs.ec)]
@@ -74,6 +76,10 @@ pub struct FsEc {
 
     #[pin]
     pub(crate) stripe_delete_work: ReffedWork<delete_empty_stripes, crate::field!(super.writes)>,
+
+    #[pin]
+    pub(crate) rebalance_work: ReffedWork<ec_rebalance_work, crate::field!(super.writes)>,
+    pub(crate) rebalance: EcRebalanceStats,
 
     #[pin]
     #[init(BioSet::new(1))]

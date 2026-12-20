@@ -663,7 +663,7 @@ pub(crate) fn repair_read(trans: &TransGuard<'_>, s: BkeySC<'_, Stripe<Validated
 
 /// Takes over the caller's claim @h and its read @read; the new stripe's task
 /// does the writes.
-fn repair_rebuild(r: &RepairRound<'_, '_>, s: BkeySC<'_, Stripe<Validated>>, h: OpenStripe<'_>,
+pub(crate) fn repair_rebuild(r: &RepairRound<'_, '_>, s: BkeySC<'_, Stripe<Validated>>, h: OpenStripe<'_>,
                   read: KBox<StripeBuf>, devs: DevsMask, carry: StripeBlockMask, move_: StripeBlockMask,
                   redundancy: u32) -> Result<(), BchError>
 {

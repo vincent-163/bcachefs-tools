@@ -87,6 +87,7 @@ const INTERNAL: &[Attr<Fs, BchError>] = &gated(started, [
     Attr::ro(c"open_buckets",           |c, out| c.open_buckets_to_text(out, None)),
     Attr::ro(c"open_buckets_partial",   |c, out| c.open_buckets_partial_to_text(out)),
     Attr::ro(c"discards",               |c, out| c.discards_to_text(out)),
+    Attr::ro(c"ec_rebalance_status",    |c, out| c.ec_rebalance_status_to_text(out)),
     Attr::ro(c"nocow_lock_table",       |c, out| c.nocow_locks.to_text(out)),
     Attr::ro(c"replicas",               |c, out| c.replicas.read().to_text(out)),
     Attr::ro(c"io_timers_read",         |c, out| c.io_clock[READ].to_text(out)),
@@ -103,6 +104,7 @@ const INTERNAL: &[Attr<Fs, BchError>] = &gated(started, [
     Attr::wo(c"trigger_reconcile_wakeup", |c, _| Ok(c.reconcile_wakeup())),
     Attr::wo(c"trigger_reconcile_pending_wakeup", |c, _| c.reconcile_pending_wakeup()),
     Attr::wo(c"trigger_copygc",         |c, _| Ok(c.copygc_trigger())),
+    Attr::wo(c"trigger_ec_rebalance",   |c, s| c.trigger_ec_rebalance(parse_int(s)?)),
     Attr::rw(c"logged_op_fail_next",    |c, out| c.logged_op_fail_next_to_text(out),
                                         |c, s| c.logged_op_fail_next_set(s)),
 

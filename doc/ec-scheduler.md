@@ -67,6 +67,30 @@ bcachefs.
      `space_coming` rather than aborting into random-IO logical walks.
    - `Reconciler::pass()` compares persistent progress counters before and after
      flushing each pass and backs off via `wait()` on zero progress.
+5. **Proportional Parity Rotation (`data/ec/head.rs`, `data/ec/stripe_new_blocks.rs`)**:
+   - Upstream allocates data blocks first via `DevStripeState` and assigns the
+     remaining devices to parity, which in heterogeneous pools pins parity
+     blocks onto the largest disks while smaller disks carry 0% parity.
+   - `pick_parity_devs()` selects `nr_redundant` distinct failure domains with
+     the lowest per-disk `parity_allocs / stripe_allocs` ratio (tie-broken by a
+     rotating `parity_cursor`) before allocating parity buckets, distributing
+     parity proportionally across all participating disks with seamless fallback
+     to the full available mask if a preferred disk cannot allocate.
+6. **Online In-Place EC Stripe Rebalance (`data/ec/rebalance.rs`, `debug/sysfs.rs`)**:
+   - Supports online rebalancing of existing EC stripes (e.g., after adding new
+     empty disks to an active EC pool) without rewriting untouched data blocks.
+   - Uses `repair_rebuild()` to relocate one block per stripe from an
+     over-utilized disk onto the least-utilized eligible disk not already in the
+     stripe (strictly enforcing distinct failure domains).
+   - Strongly prefers parity-only relocation (zero extent-btree updates), then
+     single data-block relocation, with hysteresis (`max(threshold/2, 2.5%)`)
+     and bounded journal flushes (`BATCH_FLUSH_STRIPES = 4`).
+   - Controlled via sysfs:
+     - `echo 1 > /sys/fs/bcachefs/<uuid>/internal/trigger_ec_rebalance` (start
+       with default 10% utilization spread threshold; `2..50` sets custom `%`
+       spread; `0` stops a running pass).
+     - `cat /sys/fs/bcachefs/<uuid>/internal/ec_rebalance_status` (live worker
+       state, counters, and per-disk EC utilization/tier summary).
 
 ## Verification Summary (QEMU `CONFIG_BCACHEFS_DEBUG=y`, `null_blk`, `128 KiB` buckets)
 
@@ -86,4 +110,8 @@ bcachefs.
 | | `data_update_read` / `write` | 2.71 / 2.72 GiB | **96.0 / 96.0 MiB (1.00×)** |
 | | `stripe_create` / `stripe_reuse` | 0 / 137 | **499 / 0** |
 | | Full small disk (`dev-5`) free buckets | 126 → 68 (exhausted) | **126 → 124 (protected)** |
-| All 4 scenarios | Remount SHA-256 + kernel `fsck` | — | **PASS** |
+| **E1**: Parity rotation on 2×256 MiB + 2×96 MiB (`2+1`) | Small-disk parity share | 0% | **34.6% / 35.9%** (large: 32.0% / 32.7%) |
+| **E2**: Live EC rebalance after adding 2 empty 192 MiB disks to 4×192 MiB (53.6% full) | Stripes moved (`parity_only` / `data`) | — | **851 moved (`629` parity-only, `222` single-data)** |
+| | Disk utilization before → after | `53.6%×4 / 7.7%×2` | **`41.2% / 38.2% / 39.3% / 40.6% / 35.3% / 35.3%`** |
+| **E3**: RO degraded mount + auto-online guard | Kernel panic / Oops | Panic (`write_ref_wq`) | **PASS (0 errors)** |
+| All scenarios | Remount SHA-256 + kernel `fsck` | — | **PASS** |

@@ -20,7 +20,7 @@ use crate::data::ec::head::{DevStripes, EcDevStripeState};
 use crate::data::extents_format::ExtentPtr;
 use crate::data::write::WriteFlags;
 use crate::init::dev::{DevsList, DevsMask};
-use crate::sb::members_format::MEMBER_INVALID;
+use crate::sb::members_format::{MEMBERS_MAX, MEMBER_INVALID};
 use crate::data::ec::open::OpenStripe;
 use crate::data::ec::stripe::{StripeBlockMask, StripeKey};
 use crate::data::ec::stripe_new::{BlockDevsMut, Internal, InternalGuard, Slot, StripeBlock};
@@ -73,9 +73,101 @@ fn alloc_blocks(t: &TransAttempt<'_, '_>, req: &mut AllocRequest, stripe: &mut D
     Ok(())
 }
 
+/// Pick up to @need devices from @avail with the lowest historical parity share
+/// (parity_allocs / stripe_allocs) so parity write/reconstruct load spreads
+/// proportionally across both large and small participating disks instead of
+/// concentrating 100% of parity on the largest disks.
+fn pick_parity_devs(fs: &Fs, avail: &DevsMask, chosen: &DevsMask, stripes: &DevStripes, need: usize) -> DevsMask {
+    let mut picked = DevsMask::default();
+    if need == 0 || avail.count_ones() <= need {
+        return *avail;
+    }
+
+    let rcu = read_lock();
+    let mut used_domains = [0u16; BKEY_PTRS_MAX as usize];
+    let mut nr_domains = 0usize;
+    for d in chosen.iter_ones() {
+        let dom = fs.dev_failure_domain(d, &rcu);
+        if dom != 0 && nr_domains < used_domains.len() {
+            used_domains[nr_domains] = dom;
+            nr_domains += 1;
+        }
+    }
+
+    let cursor = stripes.parity_cursor as usize % (MEMBERS_MAX as usize);
+    for _ in 0..need {
+        let mut best: Option<(usize, u64, u64, u32, usize, u16)> = None;
+        for d in (*avail & !picked).iter_ones() {
+            let dom = fs.dev_failure_domain(d, &rcu);
+            if dom != 0 && used_domains[..nr_domains].contains(&dom) {
+                continue;
+            }
+            let p = u64::from(stripes.parity_allocs[d]);
+            let t = u64::from(stripes.stripe_allocs[d]).max(1);
+            let rot = (d + MEMBERS_MAX as usize - cursor) % (MEMBERS_MAX as usize);
+            let better = match best {
+                None => true,
+                Some((_, bp, bt, bp_raw, brot, _)) => {
+                    let lhs = p.saturating_mul(bt);
+                    let rhs = bp.saturating_mul(t);
+                    (lhs, stripes.parity_allocs[d], rot) < (rhs, bp_raw, brot)
+                }
+            };
+            if better {
+                best = Some((d, p, t, stripes.parity_allocs[d], rot, dom));
+            }
+        }
+        let Some((d, _, _, _, _, dom)) = best else { break };
+        picked.set(d, true);
+        if dom != 0 && nr_domains < used_domains.len() {
+            used_domains[nr_domains] = dom;
+            nr_domains += 1;
+        }
+    }
+
+    if picked.count_ones() < need {
+        *avail
+    } else {
+        picked
+    }
+}
+
+fn record_stripe_parity_stats(stripes: &mut DevStripes, v: &Stripe<Validated>, blocks: &[Slot],
+                              had: &StripeBlockMask) {
+    let nr_blocks = usize::from(v.nr_blocks);
+    let nr_data = v.nr_data() as usize;
+    let mut overflow = false;
+
+    for i in 0..nr_blocks {
+        if had[i] || !blocks[i].gotten() {
+            continue;
+        }
+        let d = usize::from(v.block_ptrs()[i].dev());
+        if d >= MEMBERS_MAX as usize {
+            continue;
+        }
+        stripes.stripe_allocs[d] = stripes.stripe_allocs[d].saturating_add(1);
+        if i >= nr_data {
+            stripes.parity_allocs[d] = stripes.parity_allocs[d].saturating_add(1);
+        }
+        if stripes.stripe_allocs[d] >= (1 << 20) {
+            overflow = true;
+        }
+    }
+
+    if overflow {
+        for d in 0..MEMBERS_MAX as usize {
+            stripes.stripe_allocs[d] >>= 1;
+            stripes.parity_allocs[d] >>= 1;
+        }
+    }
+    stripes.parity_cursor = (stripes.parity_cursor.wrapping_add(1)) % (MEMBERS_MAX as u32);
+}
+
 fn alloc_buckets(t: &TransAttempt<'_, '_>, req: &mut AllocRequest, stripes: &mut DevStripes,
                  s: &mut InternalGuard<'_>) -> Result<(), BchError> {
     let fs = t.fs();
+    let had = s.gotten();
     let (s, block_devs) = s.parts();
     let v = s.new_stripe.stripe_mut();
     let (nr_blocks, nr_parity) = (usize::from(v.nr_blocks), usize::from(v.nr_redundant));
@@ -104,10 +196,44 @@ fn alloc_buckets(t: &TransAttempt<'_, '_>, req: &mut AllocRequest, stripes: &mut
             "new stripe with {have_data}/{nr_data} data blocks and {have_parity}/{nr_parity} parity");
 
     let blocks = &mut s.blocks;
-    alloc_blocks(t, req, &mut stripes.parity_stripe, v, blocks, block_devs, DataType::parity,
-                 nr_data..nr_blocks, &mut have_parity)?;
-    alloc_blocks(t, req, &mut stripes.block_stripe, v, blocks, block_devs, DataType::user,
-                 0..nr_data, &mut have_data)
+    let avail_all = req.devs_may_alloc;
+    let need_parity = nr_parity.saturating_sub(have_parity);
+    if need_parity != 0 && avail_all.count_ones() > need_parity {
+        let preferred = pick_parity_devs(fs, &avail_all, &req.devs_chosen, stripes, need_parity);
+        if preferred != avail_all {
+            let saved_flags = req.flags;
+            req.devs_may_alloc = preferred;
+            req.flags |= WriteFlags::alloc_nowait;
+            let pref_ret = alloc_blocks(t, req, &mut stripes.parity_stripe, v, blocks, block_devs,
+                                        DataType::parity, nr_data..nr_blocks, &mut have_parity);
+            req.flags = saved_flags;
+            // Restore remaining unused devices from avail_all
+            let mut rem = avail_all;
+            for i in (0..nr_blocks).filter(|&i| blocks[i].gotten()) {
+                let dev = v.block_ptrs()[i].dev();
+                if u32::from(dev) != MEMBER_INVALID {
+                    rem.set(dev.into(), false);
+                }
+            }
+            req.devs_may_alloc = rem;
+            if let Err(e) = pref_ret {
+                if e.is_restart() {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    if have_parity < nr_parity {
+        alloc_blocks(t, req, &mut stripes.parity_stripe, v, blocks, block_devs, DataType::parity,
+                     nr_data..nr_blocks, &mut have_parity)?;
+    }
+    let ret = alloc_blocks(t, req, &mut stripes.block_stripe, v, blocks, block_devs, DataType::user,
+                           0..nr_data, &mut have_data);
+    if ret.is_ok() {
+        record_stripe_parity_stats(stripes, v, blocks, &had);
+    }
+    ret
 }
 
 /// With every block allocated, a new block far from the others' centroid - by
