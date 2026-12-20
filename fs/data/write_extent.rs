@@ -378,7 +378,11 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
     let reserved = |e: &ExtentData<'_>, short: &AllocShort|
         short.pool || (matches!(e, ExtentData::Own(_)) && fs.bio_write.reserve_drawn());
     /* what it has room for still: its own bio's, or, in place, the data's */
-    let room = |out: &Option<BioRange<'_>>, data: &BioRange<'_>| out.map_or(data.len(), |o| o.len());
+    let mut in_place_limit = u32::MAX;
+    let room = |out: &Option<BioRange<'_>>, data: &BioRange<'_>, total_input: u32, in_place_limit: u32| match out {
+        Some(o) => o.len(),
+        None    => data.len().min(in_place_limit.saturating_sub(total_input)),
+    };
 
     assert!(data.len() >> 9 != 0, "writing an empty bio");
 
@@ -389,7 +393,8 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
             Err(e) if e.matches(Errcode::write_encoded_as_is) => {
                 let all = *data;
                 data.advance(all.len());
-                let extent = if ec_buf.is_some() {
+                let need_bounce = ec_buf.is_some() || wp.zoned_append_max_bytes(all, all.len()) < all.len();
+                let extent = if need_bounce {
                     let stripe = write_bio_alloc(fs, wp, all.len(), opf, &mut short, ec_buf);
                     stripe.bio().range().copy_from_range(all);
                     ExtentData::Own(stripe)
@@ -418,9 +423,25 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
     if dst.is_none() && write_corrupt_ratio != 0 {
         dst = Some(write_bio_alloc(fs, wp, data.len(), opf, &mut short, ec_buf));
     }
+    let block_bytes = fs.block_bytes() as u32;
+    if dst.is_none() {
+        let raw_cap = u64::from(wp.sectors_free()).saturating_mul(512).min(u64::from(data.len())) as u32;
+        let max_append = wp.zoned_append_max_bytes(*data, raw_cap);
+        let aligned = max_append - (max_append % block_bytes);
+        if aligned == 0 {
+            dst = Some(write_bio_alloc(fs, wp, data.len(), opf, &mut short, ec_buf));
+        } else {
+            in_place_limit = aligned;
+        }
+    }
     let bounce = dst.is_some();
     let start = *data;
-    let mut out = dst.as_ref().map(|d| d.bio().range());
+    let mut out = dst.as_ref().map(|d| {
+        let r = d.bio().range();
+        let max_append = wp.zoned_append_max_bytes(r, r.len());
+        let aligned = max_append - (max_append % block_bytes);
+        if aligned != 0 && aligned < r.len() { r.take(aligned) } else { r }
+    });
 
     let ret = (|| -> Result<(), BchError> {
         loop {
@@ -433,8 +454,8 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
                     "a write of {src_size} bytes, not whole blocks");
 
             if short.pages &&
-               room(&out, data) < wp.sectors_free() << 9 &&
-               room(&out, data) < fs.opts().encoded_extent_max.get() {
+               room(&out, data, total_input, in_place_limit) < wp.sectors_free() << 9 &&
+               room(&out, data, total_input, in_place_limit) < fs.opts().encoded_extent_max.get() {
                 return Ok(());
             }
 
@@ -457,7 +478,7 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
             });
 
             if !crc.is_compressed() {
-                dst_len = room(&out, data).min(src_size);
+                dst_len = room(&out, data, total_input, in_place_limit).min(src_size);
                 dst_len = dst_len.min(wp.sectors_free() << 9);
 
                 if op.bits.csum_type() != CsumType::none {
@@ -551,7 +572,7 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
             total_output += dst_len;
             total_input  += src_len;
 
-            if !(room(&out, data) != 0 &&
+            if !(room(&out, data, total_input, in_place_limit) != 0 &&
                  data.len() != 0 &&
                  wp.sectors_free() != 0 &&
                  keys.reserve(BKEY_EXTENT_U64s_MAX).is_ok()) {

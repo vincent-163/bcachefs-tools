@@ -400,6 +400,23 @@ impl<'f> LockedWritePoint<'f> {
         crate::data::ec::stripe_new::writepoint_ec_buf(self.fs, self.guard())
     }
 
+    /// Maximum prefix of @range (in bytes, <= @max_bytes) that every zoned SWR
+    /// target in this write point can submit as a single unsplit
+    /// REQ_OP_ZONE_APPEND bio without violating HBA segment or boundary limits.
+    pub fn zoned_append_max_bytes(&self, range: crate::os::bio::BioRange<'_>, max_bytes: u32) -> u32 {
+        let mut limit = max_bytes;
+        for ob in self.guard().ptrs.iter().map(|i| i.get(self.fs)) {
+            let ca = ob.ca();
+            if ca.is_swr_bucket(ob.id().bucket()) {
+                if let Some(ca_io) = self.fs.dev_get_ioref::<crate::sb::members::DevWriteRefKind>(ca.dev_idx.into()) {
+                    let dev_max = crate::os::blkdev::bvec_zone_append_max_bytes(ca_io.bdev(), range, limit);
+                    limit = limit.min(dev_max);
+                }
+            }
+        }
+        limit
+    }
+
     /// Done with, unlocked: the write point, for queueing the write's index
     /// update on.
     pub fn done(self) -> &'f WritePoint {

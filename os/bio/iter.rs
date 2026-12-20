@@ -126,6 +126,11 @@ impl<'a, V: Borrow<c::bio_vec>> BioRange<'a, V> {
         self.iter
     }
 
+    /// Raw bvec table and iterator for kernel block-layer limit checks.
+    pub fn raw_vecs_iter(&self) -> (&'a [V], &c::bvec_iter) {
+        (self.vecs, &self.iter)
+    }
+
     /// Panics past its end.
     pub fn advance(&mut self, mut bytes: u32) {
         assert!(bytes <= self.len(), "advancing a bio range of {} bytes by {bytes}", self.len());

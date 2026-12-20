@@ -174,6 +174,20 @@ pub fn max_zone_append_sectors(bdev: &BlockDevice) -> u32 {
     unsafe { c::bch2_bdev_max_zone_append_sectors(core::ptr::from_ref(bdev).cast_mut()) }
 }
 
+pub fn bvec_zone_append_max_bytes(bdev: &BlockDevice, range: crate::os::bio::BioRange<'_>, max_bytes: u32) -> u32 {
+    let (vecs, iter) = range.raw_vecs_iter();
+    let vcnt = vecs.len().min(u16::MAX as usize) as u16;
+    unsafe {
+        c::bch2_bvec_zone_append_max_bytes(
+            core::ptr::from_ref(bdev).cast_mut(),
+            vecs.as_ptr().cast(),
+            vcnt,
+            iter,
+            max_bytes,
+        )
+    }
+}
+
 pub fn report_zones<F>(bdev: &BlockDevice, sector: u64, nr_zones: u32, mut cb: F) -> Result<u32, Errno>
 where
     F: FnMut(crate::os::zoned::ZoneInfo, u32) -> Result<(), Errno>,

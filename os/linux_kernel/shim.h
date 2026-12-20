@@ -86,6 +86,11 @@ u32 bch2_bdev_nr_zones(struct block_device *bdev);
 u32 bch2_bdev_max_open_zones(struct block_device *bdev);
 u32 bch2_bdev_max_active_zones(struct block_device *bdev);
 u32 bch2_bdev_max_zone_append_sectors(struct block_device *bdev);
+u32 bch2_bvec_zone_append_max_bytes(struct block_device *bdev,
+				    const struct bio_vec *vecs,
+				    unsigned short vcnt,
+				    const struct bvec_iter *iter,
+				    u32 max_bytes);
 typedef int (*bch2_report_zone_cb)(u64 start, u64 len, u64 capacity, u64 wp,
 				   u8 zone_type, u8 cond, u32 idx, void *data);
 int bch2_blkdev_report_zones(struct block_device *bdev, u64 sector, u32 nr_zones,

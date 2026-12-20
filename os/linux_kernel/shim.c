@@ -387,9 +387,69 @@ u32 bch2_bdev_max_active_zones(struct block_device *bdev)
 u32 bch2_bdev_max_zone_append_sectors(struct block_device *bdev)
 {
 #ifdef CONFIG_BLK_DEV_ZONED
-	return bdev_max_zone_append_sectors(bdev);
+	struct request_queue *q = bdev_get_queue(bdev);
+	u32 max_append = bdev_max_zone_append_sectors(bdev);
+
+	if (!max_append)
+		return 0;
+
+	/*
+	 * REQ_OP_ZONE_APPEND bios cannot be split by the block layer
+	 * (bio_split_zone_append() fails with -EINVAL if a bio exceeds
+	 * max_segments, max_sectors, or max_zone_append_sectors).
+	 * Cap by max_sectors and (max_segments * PAGE_SIZE) so writes
+	 * stay within HBA scatter-gather limits (e.g. mpt3sas max_segments=128).
+	 */
+	if (q) {
+		const struct queue_limits *lim = &q->limits;
+		u32 max_seg_sectors = (u32)lim->max_segments << (PAGE_SHIFT - SECTOR_SHIFT);
+
+		if (lim->max_sectors && lim->max_sectors < max_append)
+			max_append = lim->max_sectors;
+		if (max_seg_sectors && max_seg_sectors < max_append)
+			max_append = max_seg_sectors;
+	}
+	return max_append;
 #else
 	return 0;
+#endif
+}
+
+u32 bch2_bvec_zone_append_max_bytes(struct block_device *bdev,
+				    const struct bio_vec *vecs,
+				    unsigned short vcnt,
+				    const struct bvec_iter *iter,
+				    u32 max_bytes)
+{
+#ifdef CONFIG_BLK_DEV_ZONED
+	struct request_queue *q = bdev_get_queue(bdev);
+	const struct queue_limits *lim;
+	struct bio tmp;
+	unsigned int nr_segs = 0;
+	u64 append_bytes;
+	u32 cap_bytes;
+	int split_sectors;
+
+	if (!q || !bdev_max_zone_append_sectors(bdev))
+		return max_bytes;
+
+	lim = &q->limits;
+	append_bytes = (u64)lim->max_zone_append_sectors << SECTOR_SHIFT;
+	cap_bytes = (append_bytes < max_bytes) ? (u32)append_bytes : max_bytes;
+
+	bio_init(&tmp, bdev, (struct bio_vec *)vecs, vcnt, REQ_OP_ZONE_APPEND);
+	tmp.bi_iter = *iter;
+	if (tmp.bi_iter.bi_size > cap_bytes)
+		tmp.bi_iter.bi_size = cap_bytes;
+
+	split_sectors = bio_split_rw_at(&tmp, lim, &nr_segs, cap_bytes);
+	if (split_sectors == 0)
+		return tmp.bi_iter.bi_size;
+	if (split_sectors > 0)
+		return (u32)split_sectors << SECTOR_SHIFT;
+	return 0;
+#else
+	return max_bytes;
 #endif
 }
 

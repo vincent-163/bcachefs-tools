@@ -354,6 +354,10 @@ pub fn max_zone_append_sectors(_bdev: &BlockDevice) -> u32 {
     0
 }
 
+pub fn bvec_zone_append_max_bytes(_bdev: &BlockDevice, _range: crate::os::bio::BioRange<'_>, max_bytes: u32) -> u32 {
+    max_bytes
+}
+
 pub fn report_zones<F>(bdev: &BlockDevice, sector: u64, nr_zones: u32, cb: F) -> Result<u32, Errno>
 where
     F: FnMut(crate::os::zoned::ZoneInfo, u32) -> Result<(), Errno>,
