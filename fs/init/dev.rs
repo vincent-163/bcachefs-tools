@@ -1650,6 +1650,10 @@ impl Fs {
             ca.mi_field_upgrades();
         }
 
+        if !self.flags.get(FsFlag::rw) {
+            return Ok(());
+        }
+
         /*
          * A member can arrive here with its add never finished: the filesystem
          * was initialized or the device added while it was absent, so nothing
