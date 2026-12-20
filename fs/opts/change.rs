@@ -117,8 +117,15 @@ fn opt_hook_pre_set(fs: &Fs, ca: Option<&Dev>, inum: u64, v: OptValue, change: b
         }
         OptValue::erasure_code(true) => {
             if fs.feature(SbFeature::zoned) {
-                fs.log().err(crate::message!("erasure coding is not supported with zoned/HM-SMR devices"));
-                return Err(BchError::from(crate::util::errno::Errno::EINVAL));
+                let has_non_zoned = fs.online_members().any(|ca| !ca.is_zoned());
+                if !has_non_zoned {
+                    fs.log().err(crate::message!("erasure coding is not supported on all-zoned HM-SMR filesystems"));
+                    return Err(BchError::from(crate::util::errno::Errno::EINVAL));
+                }
+                if change {
+                    fs.log().info(crate::message!(
+                        "erasure coding enabled on hybrid zoned filesystem; zoned/HM-SMR devices are excluded from EC stripes"));
+                }
             }
             fs.check_set_feature(SbFeature::ec);
         }

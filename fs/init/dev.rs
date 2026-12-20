@@ -1528,6 +1528,10 @@ impl Fs {
                 dev_mi.last_mount = (ktime_get_real_seconds() as u64).into();
                 dev_mi.set_initialized(MemberInitialized::pre_dev_usage);
 
+                if dev_mi.zoned() {
+                    w.sb_mut().features |= SbFeatures::zoned;
+                }
+
                 *w.fs_member_mut(dev_idx) = dev_mi;
 
                 self.dev_sb_mut(&mut w, &ca)

@@ -205,8 +205,9 @@ pub fn format(
         }
     }
 
-    if any_zoned && fs_opts.erasure_code == Some(true) {
-        die("erasure coding is not supported with zoned/HM-SMR devices");
+    let all_zoned = !dev_slice.is_empty() && dev_slice.iter().all(|d| d.zoned);
+    if all_zoned && fs_opts.erasure_code == Some(true) {
+        die("erasure coding is not supported on all-zoned HM-SMR filesystems");
     }
 
     let block_size = fs_opts.block_size.unwrap_or_else(|| pick_block_size(dev_slice) as u16);

@@ -629,7 +629,13 @@ pub fn dev_journal_alloc(ca: &Dev, new_fs: bool) -> Result<(), BchError> {
 
     /* but no more than a quarter of RAM: */
     let ram = (totalram_bytes() as u64 / 4 / ca.bucket_bytes()) as u32;
-    let nr = nr.max(JOURNAL_BUCKETS_MIN).min(ram);
+    let mut nr = nr.max(JOURNAL_BUCKETS_MIN).min(ram);
+
+    if let Some(z) = ca.zoned() {
+        let conv_cap = (z.nr_conv_zones / 4).max(JOURNAL_BUCKETS_MIN);
+        let bytes_cap = ((2u64 << 30) / ca.bucket_bytes()).max(JOURNAL_BUCKETS_MIN as u64) as u32;
+        nr = nr.min(conv_cap).min(bytes_cap);
+    }
 
     ca.log().err_fn(set_nr_loop(fs, ca, nr, new_fs))
 }
