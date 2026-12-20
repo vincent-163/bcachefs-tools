@@ -475,22 +475,57 @@ pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
             Ok(())
         }).map_err(BchError::from)?;
 
+        // Single sequential scan of Btree::alloc over SWR zones (automatically
+        // merges dirty key_cache entries via KEY_CACHED) instead of O(nr_swr)
+        // independent btree descents on multi-10TB HM-SMR drives.
+        let mut alloc_entries: Vec<(u64, DataType, u32, u32, u32)> = Vec::new();
+        {
+            let mut iter = BtreeIter::new(&trans, Btree::alloc, pos(u64::from(dev_idx), conv_end),
+                                          BtreeIterFlags::PREFETCH);
+            let max_pos = pos(u64::from(dev_idx), nbuckets.saturating_sub(1));
+            iter.for_each_max(&trans, max_pos, |_t, _, k| {
+                let a = alloc_to_v4(k);
+                let entry = (k.k.p.offset, a.data_type(), a.dirty_sectors, a.cached_sectors, a.stripe_sectors);
+                if let Some(last) = alloc_entries.last_mut().filter(|e| e.0 == entry.0) {
+                    *last = entry;
+                } else {
+                    let _ = alloc_entries.push(entry);
+                }
+                Ok(())
+            })?;
+        }
+
         let (mut resets, mut finishes, mut mismatches) = (0u32, 0u32, 0u32);
+        let mut alloc_idx = 0usize;
         for &(b, start, cond, wp) in &actions {
             if cond.is_offline() || cond.is_readonly() {
                 fs.log().warn(message!("zoned: dev {ca} zone {b} is {:?}; marking unwritable", cond));
                 continue;
             }
 
-            let (data_type, dirty_sectors, cached_sectors, stripe_sectors) = trans.lockrestart_do(|t| {
-                let mut iter = BtreeIter::new(t, Btree::alloc, pos(u64::from(dev_idx), b),
-                                              BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
-                let Some(k) = iter.peek_slot(t)? else {
-                    return Ok((DataType::free, 0u32, 0u32, 0u32));
+            while alloc_idx < alloc_entries.len() && alloc_entries[alloc_idx].0 < b {
+                alloc_idx += 1;
+            }
+
+            let (data_type, dirty_sectors, cached_sectors, stripe_sectors) =
+                if alloc_idx < alloc_entries.len() && alloc_entries[alloc_idx].0 == b {
+                    let (_, dt, dirty, cached, stripe) = alloc_entries[alloc_idx];
+                    (dt, dirty, cached, stripe)
+                } else if cond.is_empty()
+                    && trans.btree_key_cache_find(Btree::alloc, pos(u64::from(dev_idx), b)).is_none()
+                {
+                    continue;
+                } else {
+                    trans.lockrestart_do(|t| {
+                        let mut iter = BtreeIter::new(t, Btree::alloc, pos(u64::from(dev_idx), b),
+                                                      BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
+                        let Some(k) = iter.peek_slot(t)? else {
+                            return Ok((DataType::free, 0u32, 0u32, 0u32));
+                        };
+                        let a = alloc_to_v4(k);
+                        Ok((a.data_type(), a.dirty_sectors, a.cached_sectors, a.stripe_sectors))
+                    })?
                 };
-                let a = alloc_to_v4(k);
-                Ok((a.data_type(), a.dirty_sectors, a.cached_sectors, a.stripe_sectors))
-            })?;
 
             match data_type {
                 DataType::free => {
