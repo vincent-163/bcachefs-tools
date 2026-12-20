@@ -11,25 +11,32 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
+use crate::alloc::background::alloc_to_v4;
+use crate::alloc::backpointers::BackpointerPos;
+use crate::alloc::discard::invalidate_one_bucket_by_bps;
 use crate::alloc::foreground::Watermark;
 use crate::alloc::write_point::WritePointSpecifier;
 use crate::btree::bkey::{pos, BkeySC, BkeyV};
 use crate::btree::bkey_buf::BkeyBuf;
 use crate::btree::iter::{BtreeIter, BtreeIterFlags};
+use crate::btree::write_buffer::WbMaybeFlush;
 use crate::data::ec::buf::validate_msg;
 use crate::data::ec::format::Stripe;
 use crate::data::ec::head::ec_dev_tier;
 use crate::data::ec::repair::{repair_read, repair_rebuild, stripe_open, RepairRound, StripeBlocks};
 use crate::data::ec::stripe::StripeBlockMask;
 use crate::data::ec::FsEc;
-use crate::data::moving::{BucketMoves, MoveStats, MovingCtxt};
+use crate::data::moving::{BucketMoves, MoveBucketKey, MoveStats, MovingCtxt};
+use crate::data::update::{DataUpdateOpts, DataUpdateType};
 use sum_refinements::Form;
 use crate::errcode::BchError;
-use crate::format::{Btree, DataType, BKEY_PTRS_MAX};
-use crate::fs::{Fs, FsFlag};
+use crate::format::{Backpointer, Btree, DataType, BKEY_PTRS_MAX};
+use crate::fs::{Dev, Fs, FsFlag};
 use crate::init::dev::DevsMask;
+use crate::init::zoned::{SUB_STATE_OPEN, SUB_STATE_RESETTING, SUB_STATE_ZONE_OPEN};
 use crate::os::kernel::cond_resched;
 use crate::sb::members_format::MEMBERS_MAX;
+use crate::util::alloc::Vec;
 use crate::util::place::Contained;
 use crate::util::rcu::read_lock;
 use crate::util::{vstructs::Validated, Printbuf};
@@ -40,17 +47,46 @@ use pin_init::stack_pin_init;
 const DEFAULT_THRESHOLD_PERMILLE: u32 = 100; // 10.0% utilization spread
 const MIN_HYSTERESIS_PERMILLE: u32 = 25;     // 2.5% minimum hysteresis margin
 const BATCH_FLUSH_STRIPES: u32 = 4;
+const DEFAULT_ZONED_MAX_LIVE_PCT: u32 = 50;  // evacuate zones with <= 50% live sub-buckets
+const DEFAULT_ZONED_AUTO_FREE_PCT: u32 = 25; // auto-trigger when free buckets < 25%
+const ZONED_OPT_DISABLED: u32 = u32::MAX;
 
 #[derive(MaybeZeroable)]
 pub struct EcRebalanceStats {
-    pub running:            AtomicBool,
-    pub stop:               AtomicBool,
-    pub threshold_permille: AtomicU32,
-    pub stripes_scanned:    AtomicU64,
-    pub stripes_moved:      AtomicU64,
-    pub blocks_moved:       AtomicU64,
-    pub parity_only_moved:  AtomicU64,
-    pub stripes_skipped:    AtomicU64,
+    pub running:                 AtomicBool,
+    pub stop:                    AtomicBool,
+    pub zoned_defrag_only:       AtomicBool,
+    pub threshold_permille:      AtomicU32,
+    /// 0 => DEFAULT_ZONED_MAX_LIVE_PCT, ZONED_OPT_DISABLED => disabled, 1..=95 => custom %
+    pub zoned_max_live_pct:      AtomicU32,
+    /// 0 => DEFAULT_ZONED_AUTO_FREE_PCT, ZONED_OPT_DISABLED => disabled, 1..=95 => custom %
+    pub zoned_auto_free_pct:     AtomicU32,
+    pub stripes_scanned:         AtomicU64,
+    pub stripes_moved:           AtomicU64,
+    pub blocks_moved:            AtomicU64,
+    pub parity_only_moved:       AtomicU64,
+    pub stripes_skipped:         AtomicU64,
+    pub zoned_zones_evacuated:   AtomicU64,
+    pub zoned_buckets_evacuated: AtomicU64,
+    pub zoned_ec_blocks_moved:   AtomicU64,
+}
+
+impl EcRebalanceStats {
+    pub fn effective_zoned_max_live_pct(&self) -> u32 {
+        match self.zoned_max_live_pct.load(Relaxed) {
+            0 => DEFAULT_ZONED_MAX_LIVE_PCT,
+            ZONED_OPT_DISABLED => 0,
+            v => v.min(95),
+        }
+    }
+
+    pub fn effective_zoned_auto_free_pct(&self) -> u32 {
+        match self.zoned_auto_free_pct.load(Relaxed) {
+            0 => DEFAULT_ZONED_AUTO_FREE_PCT,
+            ZONED_OPT_DISABLED => 0,
+            v => v.min(95),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -250,7 +286,12 @@ pub(crate) fn ec_rebalance_work(ec: &FsEc) {
     st.blocks_moved.store(0, Relaxed);
     st.parity_only_moved.store(0, Relaxed);
     st.stripes_skipped.store(0, Relaxed);
+    st.zoned_zones_evacuated.store(0, Relaxed);
+    st.zoned_buckets_evacuated.store(0, Relaxed);
+    st.zoned_ec_blocks_moved.store(0, Relaxed);
 
+    let zoned_only = st.zoned_defrag_only.swap(false, Relaxed);
+    let zoned_max_live = st.effective_zoned_max_live_pct();
     let threshold_pm = st.threshold_permille.load(Relaxed).clamp(10, 500);
     let stats = MoveStats::default();
     stats.reset();
@@ -262,14 +303,14 @@ pub(crate) fn ec_rebalance_work(ec: &FsEc) {
     };
 
     fs.log().info(message!(
-        "ec_rebalance: starting pass (threshold={}.{}%)",
+        "ec_rebalance: starting pass (threshold={}.{}%, zoned_only={zoned_only}, zoned_max_live={zoned_max_live}%)",
         threshold_pm / 10, threshold_pm % 10));
 
     let trans = ctxt.trans();
     let mut cur_idx = 0u64;
     let mut batch_in_flight = 0u32;
 
-    while !st.stop.load(Relaxed) && !fs.flags.get(FsFlag::going_ro) {
+    while !zoned_only && !st.stop.load(Relaxed) && !fs.flags.get(FsFlag::going_ro) {
         if ctxt.ratelimit().is_err() {
             break;
         }
@@ -394,13 +435,313 @@ pub(crate) fn ec_rebalance_work(ec: &FsEc) {
     }
 
     ctxt.flush_all();
+
+    if zoned_max_live != 0 && !st.stop.load(Relaxed) && !fs.flags.get(FsFlag::going_ro) {
+        zoned_defrag_pass(fs, &ctxt, st, zoned_max_live);
+    }
+
     fs.log().info(message!(
-        "ec_rebalance: finished (scanned={}, moved={}, parity_only={}, skipped={})",
+        "ec_rebalance: finished (scanned={}, moved={}, parity_only={}, skipped={}, \
+         zoned_zones={}, zoned_buckets={}, zoned_ec_blocks={})",
         st.stripes_scanned.load(Relaxed),
         st.stripes_moved.load(Relaxed),
         st.parity_only_moved.load(Relaxed),
-        st.stripes_skipped.load(Relaxed)));
+        st.stripes_skipped.load(Relaxed),
+        st.zoned_zones_evacuated.load(Relaxed),
+        st.zoned_buckets_evacuated.load(Relaxed),
+        st.zoned_ec_blocks_moved.load(Relaxed)));
     st.running.store(false, Relaxed);
+}
+
+/// Evacuate fragmented physical SWR zones on sub-bucket zoned devices,
+/// starting with the zones holding the fewest live sub-buckets first.
+/// Handles both EC stripe/parity sub-buckets (via single-block `repair_rebuild`)
+/// and regular/cached sub-buckets (via `evacuate_bucket` / `invalidate_one_bucket_by_bps`),
+/// then triggers zone-level `REQ_OP_ZONE_RESET` via discard.
+fn zoned_defrag_pass(fs: &Fs, ctxt: &MovingCtxt<'_>, st: &EcRebalanceStats, max_live_pct: u32) {
+    let trans = ctxt.trans();
+    let _ = trans.write_buffer_flush_sync();
+
+    // (live_sub_buckets, dev_idx, phys_zone)
+    let mut candidates: Vec<(u32, u32, u64)> = Vec::new();
+    let mut any_reclaimable_empty = false;
+
+    for dev_idx in 0..fs.nr_devices() {
+        let Some(ca) = fs.dev_get(dev_idx) else { continue };
+        let Some(z) = ca.zoned() else { continue };
+        let s = z.sub_buckets_per_zone;
+        if s <= 1 || ca.mi.get().state != crate::format::MemberState::rw {
+            continue;
+        }
+        let conv_zones = u64::from(z.nr_conv_zones);
+        let nr_zones = u64::from(z.nr_zones);
+        let conv_buckets = z.nr_conv_buckets();
+        let nbuckets = ca.mi.get().nbuckets;
+        if nr_zones <= conv_zones || nbuckets <= conv_buckets {
+            continue;
+        }
+        let swr_zones = (nr_zones - conv_zones) as usize;
+        let mut live_counts: Vec<u32> = Vec::new();
+        let mut discard_counts: Vec<u32> = Vec::new();
+        if live_counts.reserve(swr_zones).is_err() || discard_counts.reserve(swr_zones).is_err() {
+            continue;
+        }
+        for _ in 0..swr_zones {
+            let _ = live_counts.push(0);
+            let _ = discard_counts.push(0);
+        }
+
+        let scan_res = {
+            let mut iter = BtreeIter::new(trans, Btree::alloc, pos(u64::from(dev_idx), conv_buckets),
+                                          BtreeIterFlags::PREFETCH);
+            let max_pos = pos(u64::from(dev_idx), nbuckets.saturating_sub(1));
+            iter.for_each_max(trans, max_pos, |_t, _, k| {
+                let b = k.k.p.offset;
+                let zone = z.bucket_to_zone(b);
+                if zone >= conv_zones && zone < nr_zones {
+                    let zi = (zone - conv_zones) as usize;
+                    let a = alloc_to_v4(k);
+                    if a.dirty_sectors != 0 || a.stripe_sectors != 0 || a.cached_sectors != 0 {
+                        live_counts[zi] = live_counts[zi].saturating_add(1);
+                    } else if a.data_type() == DataType::need_discard {
+                        discard_counts[zi] = discard_counts[zi].saturating_add(1);
+                    }
+                }
+                Ok(())
+            })
+        };
+        if scan_res.is_err() {
+            continue;
+        }
+
+        for zi in 0..swr_zones {
+            let zone = conv_zones + zi as u64;
+            if z.zone_unwritable(zone) {
+                continue;
+            }
+            let zst = z.zone_sub[zone as usize].load(core::sync::atomic::Ordering::Acquire);
+            if (zst & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) != 0 {
+                continue;
+            }
+            let live = live_counts[zi];
+            if live == 0 {
+                if discard_counts[zi] != 0 {
+                    any_reclaimable_empty = true;
+                }
+                continue;
+            }
+            if u64::from(live) * 100 <= u64::from(s) * u64::from(max_live_pct) {
+                let _ = candidates.push((live, dev_idx, zone));
+            }
+        }
+    }
+
+    if any_reclaimable_empty {
+        fs.do_discards_async();
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Sort sparsest physical zones first (fewest live sub-buckets -> max space reclaimed per MiB)
+    candidates.sort_unstable_by_key(|&(live, dev, zone)| (live, dev, zone));
+
+    let mut wb_flush = WbMaybeFlush::new();
+    let mut stripe_copy = BkeyBuf::new();
+
+    for &(_live, dev_idx, zone) in &candidates {
+        if st.stop.load(Relaxed) || fs.flags.get(FsFlag::going_ro) {
+            break;
+        }
+        let Some(ca) = fs.dev_get(dev_idx) else { continue };
+        let Some(z) = ca.zoned() else { continue };
+        let s = z.sub_buckets_per_zone;
+        let first_b = z.zone_first_bucket(zone);
+        let end_b = (first_b + u64::from(s)).min(ca.mi.get().nbuckets);
+        let mut moved_any = false;
+
+        for b in first_b..end_b {
+            if st.stop.load(Relaxed) || fs.flags.get(FsFlag::going_ro) {
+                break;
+            }
+            let bpos = pos(u64::from(dev_idx), b);
+            let alloc_info = trans.lockrestart_do(|t| {
+                let mut iter = BtreeIter::new(t, Btree::alloc, bpos,
+                                              BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
+                let Some(k) = iter.peek_slot(t)? else {
+                    return Ok(None);
+                };
+                let a = alloc_to_v4(k);
+                Ok(Some((a.data_type(), a.generation, a.dirty_sectors, a.cached_sectors, a.stripe_sectors, a.stripe_refcount)))
+            });
+            let Ok(Some((dt, bgen, dirty, cached, stripe_secs, stripe_ref))) = alloc_info else {
+                continue;
+            };
+            if dirty == 0 && cached == 0 && stripe_secs == 0 {
+                continue;
+            }
+
+            // Case 1: EC stripe data or parity sub-bucket -> relocate owning stripe block(s)
+            if stripe_ref != 0 || matches!(dt, DataType::stripe | DataType::parity) {
+                let mut stripe_idxs: Vec<u64> = Vec::new();
+                let bp_range = BackpointerPos::bucket_range(&ca, bpos);
+                let _ = trans.lockrestart_do(|t| {
+                    stripe_idxs.clear();
+                    let mut iter = BtreeIter::new(t, Btree::backpointers, *bp_range.start(), BtreeIterFlags::empty());
+                    while let Some(k) = iter.peek_max(t, *bp_range.end())? {
+                        if let Some(bp) = k.arm::<Backpointer>() {
+                            if bp.v().target().btree == Btree::stripes {
+                                let idx = bp.v().pos.offset;
+                                if !stripe_idxs.contains(&idx) {
+                                    let _ = stripe_idxs.push(idx);
+                                }
+                            }
+                        }
+                        iter.advance();
+                    }
+                    Ok(())
+                });
+
+                for sidx in stripe_idxs {
+                    if st.stop.load(Relaxed) || fs.flags.get(FsFlag::going_ro) {
+                        break;
+                    }
+                    if evacuate_zoned_stripe_block(fs, ctxt, &mut stripe_copy, sidx, dev_idx, b) {
+                        st.zoned_ec_blocks_moved.fetch_add(1, Relaxed);
+                        moved_any = true;
+                    }
+                }
+                continue;
+            }
+
+            // Case 2: Non-EC dirty user sub-bucket -> evacuate via MovingCtxt
+            if dirty != 0 {
+                let data_opts = DataUpdateOpts {
+                    type_: DataUpdateType::copygc,
+                    ..::pin_init::zeroed()
+                };
+                stack_pin_init!(let moves = BucketMoves::new());
+                let res = ctxt.evacuate_bucket(&moves, MoveBucketKey { bucket: bpos, generation: u32::from(bgen) }, data_opts);
+                ctxt.flush_all();
+                if res.is_ok() {
+                    st.zoned_buckets_evacuated.fetch_add(1, Relaxed);
+                    moved_any = true;
+                }
+            } else if cached != 0 {
+                // Case 3: Cached-only sub-bucket pinning this zone -> invalidate
+                if invalidate_one_bucket_by_bps(trans, &ca, bpos, bgen, &mut wb_flush).is_ok() {
+                    st.zoned_buckets_evacuated.fetch_add(1, Relaxed);
+                    moved_any = true;
+                }
+            }
+        }
+
+        if moved_any {
+            ctxt.flush_all();
+            let _ = trans.write_buffer_flush_sync();
+            let _ = fs.journal_flush();
+            fs.do_discards_async();
+            st.zoned_zones_evacuated.fetch_add(1, Relaxed);
+        }
+        cond_resched();
+    }
+}
+
+/// Relocate the single EC block at `(src_dev, src_bucket)` in stripe `stripe_idx`
+/// off a fragmented physical zone onto a fresh bucket (allocating from a fresh
+/// non-fragmented zone on `src_dev`, preserving exact stripe failure domains).
+fn evacuate_zoned_stripe_block(fs: &Fs, ctxt: &MovingCtxt<'_>, stripe_copy: &mut BkeyBuf,
+                               stripe_idx: u64, src_dev: u32, src_bucket: u64) -> bool {
+    let trans = ctxt.trans();
+    if fs.stripe_is_open(stripe_idx) {
+        return false;
+    }
+    let Ok(Some(h)) = stripe_open(trans, stripe_idx) else {
+        return false;
+    };
+    let reloaded = trans.lockrestart_do(|t| {
+        let mut iter = BtreeIter::new(t, Btree::stripes, pos(0, stripe_idx),
+                                      BtreeIterFlags::CACHED | BtreeIterFlags::INTENT);
+        let Some(k) = iter.peek_slot(t)?.filter(|k| k.is::<Stripe>()) else {
+            return Ok(false);
+        };
+        stripe_copy.set_key(k);
+        Ok(true)
+    });
+    if !matches!(reloaded, Ok(true)) {
+        drop(h);
+        return false;
+    }
+    let Some(s) = BkeySC::from(&*stripe_copy).arm::<Stripe>() else {
+        drop(h);
+        return false;
+    };
+
+    let v = s.v();
+    let nr_data = v.nr_data() as usize;
+    let mut blk_idx = None;
+    for (i, ptr) in v.block_ptrs().iter().enumerate() {
+        if u32::from(ptr.dev()) == src_dev {
+            let rcu = read_lock();
+            if fs.dev_rcu(src_dev, &rcu).is_some_and(|ca| ca.sector_to_bucket(ptr.offset()) == src_bucket) {
+                blk_idx = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(blk_idx) = blk_idx else {
+        drop(h);
+        return false;
+    };
+
+    let Ok(b) = StripeBlocks::get(fs, s) else {
+        drop(h);
+        return false;
+    };
+    if b.live.not_any() || b.bad.any() {
+        drop(h);
+        return false;
+    }
+
+    let (mut buf, read_all) = match repair_read(trans, s, b.live) {
+        Ok(val) => val,
+        Err(_) => {
+            drop(h);
+            return false;
+        }
+    };
+    if read_all && validate_msg(fs, s, &mut buf, true, b.live, here!()).is_err() {
+        drop(h);
+        return false;
+    }
+
+    // Carry every other live data block in place; move ONLY blk_idx if it is
+    // a live data block (if parity block, move_ is empty -> parity-only move!).
+    let mut carry = b.live;
+    carry.set(blk_idx, false);
+    let mut move_ = StripeBlockMask::ZERO;
+    if blk_idx < nr_data && b.live[blk_idx] {
+        move_.set(blk_idx, true);
+    }
+
+    // Keep the exact set of devices currently in the stripe: src_dev is already
+    // domain-disjoint from every other block, and since the fragmented zone has
+    // wp_sub == sub_per_zone, repair_rebuild() allocates a brand-new sub-bucket
+    // in a fresh open/empty zone on src_dev (or any other eligible device).
+    let mut devs = DevsMask::default();
+    for ptr in v.block_ptrs() {
+        let d = usize::from(ptr.dev());
+        if d < MEMBERS_MAX as usize {
+            devs.set(d, true);
+        }
+    }
+
+    let redundancy = u32::from(v.nr_redundant);
+    stack_pin_init!(let moves = BucketMoves::new());
+    let round = RepairRound { trans, moving: ctxt.shared(), moves: &moves };
+    let res = repair_rebuild(&round, s, h, buf, devs, carry, move_, redundancy);
+    ctxt.flush_all();
+    res.is_ok()
 }
 
 impl Fs {
@@ -416,29 +757,92 @@ impl Fs {
             (arg.clamp(2, 50)) * 10
         };
         st.threshold_permille.store(threshold_pm, Relaxed);
+        st.zoned_defrag_only.store(false, Relaxed);
         st.stop.store(false, Relaxed);
         self.ec.rebalance_work.queue(self.write_ref_wq());
         Ok(())
+    }
+
+    pub fn trigger_zoned_defrag(&self, arg: u32) -> Result<(), BchError> {
+        let st = &self.ec.rebalance;
+        if arg == 0 {
+            st.stop.store(true, Relaxed);
+            return Ok(());
+        }
+        if arg >= 2 {
+            st.zoned_max_live_pct.store(arg.clamp(1, 95), Relaxed);
+        } else if st.zoned_max_live_pct.load(Relaxed) == ZONED_OPT_DISABLED {
+            st.zoned_max_live_pct.store(DEFAULT_ZONED_MAX_LIVE_PCT, Relaxed);
+        }
+        st.zoned_defrag_only.store(true, Relaxed);
+        st.stop.store(false, Relaxed);
+        self.ec.rebalance_work.queue(self.write_ref_wq());
+        Ok(())
+    }
+
+    pub fn set_ec_rebalance_zoned_defrag(&self, arg: u32) {
+        let v = if arg == 0 { ZONED_OPT_DISABLED } else { arg.clamp(1, 95) };
+        self.ec.rebalance.zoned_max_live_pct.store(v, Relaxed);
+    }
+
+    pub fn set_zoned_defrag_auto_free_pct(&self, arg: u32) {
+        let v = if arg == 0 { ZONED_OPT_DISABLED } else { arg.clamp(1, 95) };
+        self.ec.rebalance.zoned_auto_free_pct.store(v, Relaxed);
+    }
+
+    /// Auto-trigger zoned fragmentation compaction when a sub-bucket zoned
+    /// device's free capacity drops below `zoned_auto_free_pct`.
+    pub fn zoned_maybe_auto_defrag(&self, ca: &Dev) {
+        let st = &self.ec.rebalance;
+        if st.running.load(Relaxed) || self.flags.get(FsFlag::going_ro) {
+            return;
+        }
+        let auto_pct = st.effective_zoned_auto_free_pct();
+        let max_live = st.effective_zoned_max_live_pct();
+        if auto_pct == 0 || max_live == 0 {
+            return;
+        }
+        let Some(z) = ca.zoned() else { return };
+        if z.sub_buckets_per_zone <= 1 {
+            return;
+        }
+        let swr_buckets = ca.mi.get().nbuckets.saturating_sub(z.nr_conv_buckets());
+        if swr_buckets == 0 {
+            return;
+        }
+        let usage = ca.usage_read_fast();
+        let free = usage.buckets[DataType::free];
+        if free.saturating_mul(100) < swr_buckets.saturating_mul(u64::from(auto_pct)) {
+            st.zoned_defrag_only.store(true, Relaxed);
+            st.stop.store(false, Relaxed);
+            self.ec.rebalance_work.queue(self.write_ref_wq());
+        }
     }
 
     pub fn ec_rebalance_status_to_text(&self, out: &mut Printbuf) {
         let st = &self.ec.rebalance;
         let pm = st.threshold_permille.load(Relaxed);
         let pm = if pm == 0 { DEFAULT_THRESHOLD_PERMILLE } else { pm };
-        prt!(out, "state:              {}\n", if st.running.load(Relaxed) { "running" } else { "idle" });
-        prt!(out, "threshold_pct:      {}.{}\n", pm / 10, pm % 10);
-        prt!(out, "stripes_scanned:    {}\n", st.stripes_scanned.load(Relaxed));
-        prt!(out, "stripes_moved:      {}\n", st.stripes_moved.load(Relaxed));
-        prt!(out, "blocks_moved:       {}\n", st.blocks_moved.load(Relaxed));
-        prt!(out, "parity_only_moved:  {}\n", st.parity_only_moved.load(Relaxed));
-        prt!(out, "stripes_skipped:    {}\n", st.stripes_skipped.load(Relaxed));
+        prt!(out, "state:                   {}\n", if st.running.load(Relaxed) { "running" } else { "idle" });
+        prt!(out, "ec_single_write:         {}\n", u8::from(self.ec.single_write.load(Relaxed)));
+        prt!(out, "threshold_pct:           {}.{}\n", pm / 10, pm % 10);
+        prt!(out, "zoned_defrag_max_live:   {}%\n", st.effective_zoned_max_live_pct());
+        prt!(out, "zoned_auto_free_pct:     {}%\n", st.effective_zoned_auto_free_pct());
+        prt!(out, "stripes_scanned:         {}\n", st.stripes_scanned.load(Relaxed));
+        prt!(out, "stripes_moved:           {}\n", st.stripes_moved.load(Relaxed));
+        prt!(out, "blocks_moved:            {}\n", st.blocks_moved.load(Relaxed));
+        prt!(out, "parity_only_moved:       {}\n", st.parity_only_moved.load(Relaxed));
+        prt!(out, "stripes_skipped:         {}\n", st.stripes_skipped.load(Relaxed));
+        prt!(out, "zoned_zones_evacuated:   {}\n", st.zoned_zones_evacuated.load(Relaxed));
+        prt!(out, "zoned_buckets_evacuated: {}\n", st.zoned_buckets_evacuated.load(Relaxed));
+        prt!(out, "zoned_ec_blocks_moved:   {}\n", st.zoned_ec_blocks_moved.load(Relaxed));
 
         let rcu = read_lock();
         prt!(out, "ec_devices:\n");
         for d in 0..self.nr_devices() {
             let Some(ca) = self.dev_rcu(d, &rcu) else { continue };
             let mi = ca.mi.get();
-            if mi.state != crate::format::MemberState::rw || mi.durability == 0 || ca.is_zoned()
+            if mi.state != crate::format::MemberState::rw || mi.durability == 0 || !ca.is_zoned_ec_eligible()
                 || !mi.data_allowed.contains(DataType::user.into())
             {
                 continue;
@@ -448,9 +852,10 @@ impl Fs {
             let eff_free = ca.effective_free_buckets(&usage, Watermark::normal).min(usable);
             let used_pm = 1000u32.saturating_sub(((u128::from(eff_free) * 1000) / u128::from(usable)) as u32);
             let tier = ec_dev_tier(self, ca, &usage);
-            prt!(out, "  dev-{d} ({ca}): used={}.{}% eff_free={eff_free}/{usable} stripe={} parity={} tier={tier}\n",
+            prt!(out, "  dev-{d} ({ca}): used={}.{}% eff_free={eff_free}/{usable} stripe={} parity={} tier={tier}{}\n",
                  used_pm / 10, used_pm % 10,
-                 usage.buckets[DataType::stripe], usage.buckets[DataType::parity]);
+                 usage.buckets[DataType::stripe], usage.buckets[DataType::parity],
+                 if ca.is_zoned() { " [zoned-sub]" } else { "" });
         }
     }
 }

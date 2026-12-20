@@ -118,6 +118,8 @@ pub struct EcBio<M: MapBuf> {
     /// For the endio's staleness check
     ptr: ExtentPtr,
     idx: u8,
+    /// Non-zero for writes to a zoned SWR bucket: sectors to account on success.
+    zoned_write_sectors: u32,
     #[pin]
     #[rcu_head]
     dev: DevBio<Buffer<M>>,
@@ -150,10 +152,24 @@ impl<M: MapBuf> Gathered<BlockErrs> for EcBio<M> {
     fn done(self: Pin<&mut Self>, status: Result<(), BlkStatus>) -> BlockErrs {
         let this = self.project();
         let (ca, _) = this.dev.end();
+        let zoned_sectors = *this.zoned_write_sectors;
         let e = match status {
-            Err(e) => Some(e.into()),
+            Err(e) => {
+                if zoned_sectors != 0 {
+                    ca.fs().event_inc(crate::debug::trace::events::zoned_io_error);
+                }
+                Some(e.into())
+            }
             Ok(()) if ca.dev_ptr_stale(this.ptr, &read_lock()) => Some(ca.fs().err(Errcode::stripe_read_ptr_stale)),
-            Ok(()) => None,
+            Ok(()) => {
+                if zoned_sectors != 0 {
+                    let b = ca.sector_to_bucket(this.ptr.offset());
+                    if let Some(ob) = ca.fs().open_bucket(this.ptr.dev().into(), b) {
+                        ob.zoned_sectors_written.fetch_add(zoned_sectors, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                None
+            }
         };
         let mut errs = BlockErrs::default();
         errs.0[usize::from(*this.idx)] = e;
@@ -223,6 +239,14 @@ where
         }
         ca.io_done_add(M::Rw::RW, data_type, sectors.into());
 
+        let is_zoned_swr_write = M::Rw::RW == WRITE && ca.is_swr_bucket(ca.sector_to_bucket(ptr.offset()));
+        if is_zoned_swr_write {
+            let b = ca.sector_to_bucket(ptr.offset());
+            if let Some(ob) = fs.open_bucket(ptr.dev().into(), b) {
+                ob.zoned_io_submitted.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
         let opf = if M::Rw::RW == WRITE { c::req_op_REQ_OP_WRITE } else { c::req_op_REQ_OP_READ };
         let bytes = (sectors as usize) << 9;
         let start = ((sector_offset - offset) as usize) << 9;
@@ -238,9 +262,11 @@ where
             let nr_vecs = buf_nr_bvecs(p, b);
             let (chunk, tail) = rest.split_at(b);
             rest = tail;
+            let zoned_write_sectors = if is_zoned_swr_write { (b >> 9) as u32 } else { 0 };
             let bio = set.alloc_as::<EcBio<M>, BchError, _>(nr_vecs as u16, opf, |at| pin_init!(EcBio {
                 ptr,
                 idx: idx as u8,
+                zoned_write_sectors,
                 dev <- DevBio::new(at.init_from(|bio| Ok::<_, BchError>(Buffer::fill(bio, chunk)))),
             }? BchError)).expect("a bio from the stripe bioset's mempool");
 

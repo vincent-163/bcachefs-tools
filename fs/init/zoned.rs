@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Host-Managed SMR / Zoned Block Device (ZBD) runtime state, asynchronous
-//! zone close/finish/reset worker, mount-time WP reconciliation, and
-//! observability (sysfs / debugfs).
+//! Host-Managed SMR / Zoned Block Device (ZBD) runtime state, logical
+//! sub-bucket sequential zone allocation, asynchronous zone close/pad/finish
+//! worker, mount-time WP reconciliation, and observability (sysfs / debugfs).
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 use pin_init::Zeroable;
 
@@ -35,6 +35,16 @@ pub const ZONE_FLAG_OFFLINE: u8 = 1 << 1;
 pub const ZONE_FLAG_READONLY: u8 = 1 << 2;
 pub const ZONE_FLAG_QUARANTINE: u8 = 1 << 3;
 
+/// Per-physical-zone atomic state bits for logical sub-buckets (`zone_sub[z]`):
+/// - bits 0..16: `wp_sub` (`0..=sub_buckets_per_zone`), the next sub-bucket at hardware WP
+/// - bit 16: a sub-bucket in this physical zone is currently open/writing
+/// - bit 17: this physical zone is currently hardware-open (counted in `open_zones`)
+/// - bit 18: `REQ_OP_ZONE_RESET` is currently in flight for this physical zone
+pub const SUB_WP_MASK: u32         = 0x0000_FFFF;
+pub const SUB_STATE_OPEN: u32      = 1 << 16;
+pub const SUB_STATE_ZONE_OPEN: u32 = 1 << 17;
+pub const SUB_STATE_RESETTING: u32 = 1 << 18;
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZoneCloseAction {
@@ -43,6 +53,11 @@ pub enum ZoneCloseAction {
     /// the hardware open-zone slot and quarantine it from further allocation
     /// rather than issuing an unchecked runtime ZONE_RESET.
     FinishQuarantine = 2,
+    /// Logical sub-bucket mode (`sub_buckets_per_zone > 1`): clean partial
+    /// sub-bucket closed early (`sub_idx + 1 < sub_buckets_per_zone`). Zero-pad
+    /// to the exact `bucket_size` boundary so the rest of the 256 MiB physical
+    /// zone stays usable sequentially.
+    PadSub = 3,
 }
 
 impl ZoneCloseAction {
@@ -50,13 +65,24 @@ impl ZoneCloseAction {
         match v {
             1 => Some(Self::Finish),
             2 => Some(Self::FinishQuarantine),
+            3 => Some(Self::PadSub),
             _ => None,
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZonedSubAcquire {
+    Ok,
+    /// Another sub-bucket in this zone is open/resetting, or WP does not match.
+    Busy,
+    /// Opening a fresh physical zone would exceed `effective_max_open`.
+    NeedOpenSlot,
+}
+
 pub struct DevZoned {
     pub zone_sectors: u64,
+    pub sub_buckets_per_zone: u32,
     pub nr_zones: u32,
     pub nr_conv_zones: u32,
     pub max_open_zones: u32,
@@ -67,6 +93,42 @@ pub struct DevZoned {
     pub open_zone_wait: EventCount,
     pub zone_cap: Vec<u32>,
     pub zone_flags: Vec<AtomicU8>,
+    /// Length `nr_zones` when `sub_buckets_per_zone > 1`, empty when `== 1`.
+    pub zone_sub: Vec<AtomicU32>,
+}
+
+impl DevZoned {
+    #[inline]
+    pub fn nr_conv_buckets(&self) -> u64 {
+        u64::from(self.nr_conv_zones) * u64::from(self.sub_buckets_per_zone)
+    }
+
+    #[inline]
+    pub fn bucket_to_zone(&self, b: u64) -> u64 {
+        if self.sub_buckets_per_zone <= 1 { b } else { b / u64::from(self.sub_buckets_per_zone) }
+    }
+
+    #[inline]
+    pub fn bucket_sub_idx(&self, b: u64) -> u32 {
+        if self.sub_buckets_per_zone <= 1 { 0 } else { (b % u64::from(self.sub_buckets_per_zone)) as u32 }
+    }
+
+    #[inline]
+    pub fn zone_first_bucket(&self, zone: u64) -> u64 {
+        zone * u64::from(self.sub_buckets_per_zone)
+    }
+
+    #[inline]
+    pub fn zone_start_sector(&self, zone: u64) -> u64 {
+        zone * self.zone_sectors
+    }
+
+    #[inline]
+    pub fn zone_unwritable(&self, zone: u64) -> bool {
+        self.zone_flags.get(zone as usize).is_some_and(|f| {
+            f.load(Relaxed) & (ZONE_FLAG_OFFLINE | ZONE_FLAG_READONLY | ZONE_FLAG_QUARANTINE) != 0
+        })
+    }
 }
 
 /// Zero-initialized `Late<DevZonedSlot, StateLock>` wrapper on `Dev`.
@@ -117,26 +179,41 @@ pub fn dev_zoned_init(fs: &Fs, ca: &Dev, bdev: &BlockDevice, sb: &Sb, err: &mut 
         return Err(BchError::from(Errno::EINVAL));
     }
 
-    if zone_sectors != u64::from(mi.bucket_size) {
-        prt!(err, "Cannot online {}: zone size ({zone_sectors} sectors) != bucket size ({} sectors)\n",
-             ca, mi.bucket_size);
+    let bucket_sectors = u64::from(mi.bucket_size);
+    if bucket_sectors == 0 || bucket_sectors > zone_sectors || zone_sectors % bucket_sectors != 0 {
+        prt!(err, "Cannot online {}: bucket size ({bucket_sectors} sectors) must evenly divide zone size ({zone_sectors} sectors)\n",
+             ca);
         return Err(BchError::from(Errno::EINVAL));
     }
+    let sub_per_zone_u64 = zone_sectors / bucket_sectors;
+    if sub_per_zone_u64 > u64::from(u16::MAX) {
+        prt!(err, "Cannot online {}: too many logical sub-buckets per zone ({sub_per_zone_u64} > {})\n",
+             ca, u16::MAX);
+        return Err(BchError::from(Errno::EINVAL));
+    }
+    let sub_buckets_per_zone = sub_per_zone_u64 as u32;
 
-    if u64::from(nr_zones) < mi.nbuckets {
-        prt!(err, "Cannot online {}: device has {nr_zones} zones, fewer than sb nbuckets ({})\n",
-             ca, mi.nbuckets);
+    if u64::from(nr_zones) * u64::from(sub_buckets_per_zone) < mi.nbuckets {
+        prt!(err, "Cannot online {}: device has {} buckets ({nr_zones} zones x {sub_buckets_per_zone}), fewer than sb nbuckets ({})\n",
+             ca, u64::from(nr_zones) * u64::from(sub_buckets_per_zone), mi.nbuckets);
         return fs.throw(Errcode::device_size_too_small);
     }
 
     let mut zone_cap = Vec::new();
     let mut zone_flags = Vec::new();
+    let mut zone_sub = Vec::new();
     let cap_len = nr_zones as usize;
     zone_cap.reserve(cap_len).map_err(|_| BchError::from(Errno::ENOMEM))?;
     zone_flags.reserve(cap_len).map_err(|_| BchError::from(Errno::ENOMEM))?;
+    if sub_buckets_per_zone > 1 {
+        zone_sub.reserve(cap_len).map_err(|_| BchError::from(Errno::ENOMEM))?;
+    }
     for _ in 0..cap_len {
         let _ = zone_cap.push(zone_sectors as u32);
         let _ = zone_flags.push(AtomicU8::new(0));
+        if sub_buckets_per_zone > 1 {
+            let _ = zone_sub.push(AtomicU32::new(0));
+        }
     }
 
     let mut nr_conv_zones: u32 = 0;
@@ -190,6 +267,7 @@ pub fn dev_zoned_init(fs: &Fs, ca: &Dev, bdev: &BlockDevice, sb: &Sb, err: &mut 
 
     let dz = kbox_new(DevZoned {
         zone_sectors,
+        sub_buckets_per_zone,
         nr_zones,
         nr_conv_zones,
         max_open_zones,
@@ -200,12 +278,13 @@ pub fn dev_zoned_init(fs: &Fs, ca: &Dev, bdev: &BlockDevice, sb: &Sb, err: &mut 
         open_zone_wait: EventCount::new(),
         zone_cap,
         zone_flags,
+        zone_sub,
     }).map_err(|_| BchError::from(Errno::ENOMEM))?;
 
     fs.log().info(message!(
-        "zoned device {ca}: zone_size={} sectors, nr_zones={nr_zones}, conv_zones={nr_conv_zones}, \
-         max_open={max_open_zones}, max_active={max_active_zones}, max_append={max_zone_append_sectors} sectors",
-        zone_sectors));
+        "zoned device {ca}: zone_size={zone_sectors} sectors, bucket_size={bucket_sectors} sectors \
+         (sub_buckets_per_zone={sub_buckets_per_zone}), nr_zones={nr_zones}, conv_zones={nr_conv_zones}, \
+         max_open={max_open_zones}, max_active={max_active_zones}, max_append={max_zone_append_sectors} sectors"));
 
     Ok(Some(dz))
 }
@@ -223,35 +302,70 @@ impl Dev {
         self.zoned().is_some()
     }
 
+    /// True if this device may participate in erasure-coded stripes.
+    /// Conventional devices are always eligible; zoned devices are eligible
+    /// when configured with logical sub-buckets fitting in `Stripe::sectors`
+    /// (`bucket_size <= u16::MAX` sectors = ~32 MiB).
+    pub fn is_zoned_ec_eligible(&self) -> bool {
+        !self.is_zoned() || u64::from(self.mi.get().bucket_size) <= u64::from(u16::MAX)
+    }
+
+    pub fn zoned_sub_per_zone(&self) -> u32 {
+        self.zoned().map_or(1, |z| z.sub_buckets_per_zone)
+    }
+
     pub fn is_swr_bucket(&self, b: u64) -> bool {
-        self.zoned().is_some_and(|z| b >= u64::from(z.nr_conv_zones))
+        self.zoned().is_some_and(|z| b >= z.nr_conv_buckets())
+    }
+
+    /// Physical zone start sector for @b (required as `bi_sector` for `REQ_OP_ZONE_APPEND`).
+    pub fn zoned_zone_start_sector(&self, b: u64) -> u64 {
+        match self.zoned() {
+            Some(z) => z.zone_start_sector(z.bucket_to_zone(b)),
+            None => self.bucket_to_sector(b),
+        }
     }
 
     pub fn zoned_bucket_cap(&self, b: u64) -> u32 {
+        let bs = self.mi.get().bucket_size;
         match self.zoned() {
-            Some(z) => z.zone_cap.get(b as usize).copied().unwrap_or(self.mi.get().bucket_size),
-            None => self.mi.get().bucket_size,
+            Some(z) => {
+                let zone = z.bucket_to_zone(b) as usize;
+                let zcap = z.zone_cap.get(zone).copied().unwrap_or(z.zone_sectors as u32);
+                if z.sub_buckets_per_zone <= 1 {
+                    zcap
+                } else {
+                    let sub_off = z.bucket_sub_idx(b).saturating_mul(bs);
+                    zcap.saturating_sub(sub_off).min(bs)
+                }
+            }
+            None => bs,
         }
     }
 
     pub fn zoned_bucket_unwritable(&self, b: u64) -> bool {
-        self.zoned().is_some_and(|z| {
-            z.zone_flags.get(b as usize).is_some_and(|f| {
-                f.load(Relaxed) & (ZONE_FLAG_OFFLINE | ZONE_FLAG_READONLY | ZONE_FLAG_QUARANTINE) != 0
-            })
-        })
+        self.zoned().is_some_and(|z| z.zone_unwritable(z.bucket_to_zone(b)))
     }
 
     pub fn zoned_quarantine_bucket(&self, b: u64) {
         if let Some(z) = self.zoned() {
-            if let Some(f) = z.zone_flags.get(b as usize) {
+            let zone = z.bucket_to_zone(b) as usize;
+            if let Some(f) = z.zone_flags.get(zone) {
+                f.fetch_or(ZONE_FLAG_QUARANTINE, Relaxed);
+            }
+        }
+    }
+
+    pub fn zoned_quarantine_zone(&self, zone: u64) {
+        if let Some(z) = self.zoned() {
+            if let Some(f) = z.zone_flags.get(zone as usize) {
                 f.fetch_or(ZONE_FLAG_QUARANTINE, Relaxed);
             }
         }
     }
 
     pub fn zoned_max_append_sectors(&self, b: u64) -> u32 {
-        self.zoned().filter(|z| b >= u64::from(z.nr_conv_zones))
+        self.zoned().filter(|z| b >= z.nr_conv_buckets())
             .map_or(0, |z| z.max_zone_append_sectors)
     }
 
@@ -262,7 +376,7 @@ impl Dev {
         let Some(z) = self.zoned() else {
             return (first, end);
         };
-        let conv_end = u64::from(z.nr_conv_zones).min(end);
+        let conv_end = z.nr_conv_buckets().min(end);
         match data_type {
             DataType::btree | DataType::journal | DataType::sb => (first, conv_end),
             _ => (first.max(conv_end), end),
@@ -271,11 +385,357 @@ impl Dev {
 
     pub fn zoned_open_zone_put(&self) {
         if let Some(z) = self.zoned() {
-            z.open_zones.fetch_sub(1, core::sync::atomic::Ordering::Release);
+            z.open_zones.fetch_sub(1, Release);
             z.open_zone_wait.wake();
             self.fs().allocator.open_buckets_events.wake();
             self.alloc_wake();
         }
+    }
+
+    // ── Logical sub-bucket sequential zone state machine ────────────────
+
+    /// Fast-path packing: return the next sequential sub-bucket in an
+    /// ALREADY-OPEN physical SWR zone (`ZONE_OPEN && !SUB_OPEN && !RESETTING`)
+    /// so sequential writes pack tightly into one physical zone at a time.
+    pub fn zoned_sub_pick_open_bucket(&self) -> Option<u64> {
+        let z = self.zoned()?;
+        if z.sub_buckets_per_zone <= 1 {
+            return None;
+        }
+        let s = z.sub_buckets_per_zone;
+        let nbuckets = self.mi.get().nbuckets;
+        for zone in u64::from(z.nr_conv_zones)..u64::from(z.nr_zones) {
+            if z.zone_unwritable(zone) {
+                continue;
+            }
+            let cur = z.zone_sub[zone as usize].load(Acquire);
+            if (cur & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) == SUB_STATE_ZONE_OPEN {
+                let wp = cur & SUB_WP_MASK;
+                if wp < s {
+                    let b = z.zone_first_bucket(zone) + u64::from(wp);
+                    if b < nbuckets {
+                        return Some(b);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// True if logical bucket @b can currently be allocated (for non-zoned or
+    /// 1:1 zoned devices, checks `!unwritable`; for sub-bucket zoned devices,
+    /// requires @b == exact `wp_sub[zone]` and zone not open/resetting).
+    pub fn zoned_can_alloc_bucket(&self, b: u64) -> bool {
+        let Some(z) = self.zoned() else { return true };
+        let zone = z.bucket_to_zone(b);
+        if z.zone_unwritable(zone) {
+            return false;
+        }
+        if z.sub_buckets_per_zone <= 1 || b < z.nr_conv_buckets() {
+            return true;
+        }
+        let cur = z.zone_sub[zone as usize].load(Acquire);
+        (cur & (SUB_STATE_OPEN | SUB_STATE_RESETTING)) == 0 && (cur & SUB_WP_MASK) == z.bucket_sub_idx(b)
+    }
+
+    /// For a sub-bucket zoned device, when @b is not currently allocatable,
+    /// jump directly to the next candidate bucket at an eligible physical
+    /// zone's `wp_sub[zone]` within `[range_min, range_max)`.
+    pub fn zoned_next_alloc_bucket(&self, b: u64, range_min: u64, range_max: u64, forwards: bool) -> Option<u64> {
+        let z = self.zoned()?;
+        let s = z.sub_buckets_per_zone;
+        if s <= 1 {
+            return if forwards {
+                (b + 1 < range_max).then_some(b + 1)
+            } else {
+                (b > range_min).then_some(b - 1)
+            };
+        }
+        let min_zone = z.bucket_to_zone(range_min);
+        let max_zone = z.bucket_to_zone(range_max.saturating_sub(1)).min(u64::from(z.nr_zones.saturating_sub(1)));
+        let start_zone = z.bucket_to_zone(b);
+
+        if forwards {
+            let mut zone = start_zone;
+            while zone <= max_zone {
+                if !z.zone_unwritable(zone) {
+                    let cur = z.zone_sub[zone as usize].load(Acquire);
+                    if (cur & (SUB_STATE_OPEN | SUB_STATE_RESETTING)) == 0 {
+                        let wp = cur & SUB_WP_MASK;
+                        if wp < s {
+                            let cand = z.zone_first_bucket(zone) + u64::from(wp);
+                            if cand > b && cand < range_max {
+                                return Some(cand);
+                            }
+                        }
+                    }
+                }
+                zone += 1;
+            }
+            None
+        } else {
+            let mut zone = start_zone;
+            loop {
+                if !z.zone_unwritable(zone) {
+                    let cur = z.zone_sub[zone as usize].load(Acquire);
+                    if (cur & (SUB_STATE_OPEN | SUB_STATE_RESETTING)) == 0 {
+                        let wp = cur & SUB_WP_MASK;
+                        if wp < s {
+                            let cand = z.zone_first_bucket(zone) + u64::from(wp);
+                            if cand < b && cand >= range_min {
+                                return Some(cand);
+                            }
+                        }
+                    }
+                }
+                if zone <= min_zone {
+                    break;
+                }
+                zone -= 1;
+            }
+            None
+        }
+    }
+
+    /// Atomically claim sub-bucket @b (checking WP match, exclusive `SUB_STATE_OPEN`,
+    /// and `open_zones < limit` when opening a fresh physical zone).
+    pub fn zoned_sub_acquire(&self, b: u64, limit: u32) -> ZonedSubAcquire {
+        let Some(z) = self.zoned() else { return ZonedSubAcquire::Ok };
+        if z.sub_buckets_per_zone <= 1 {
+            return ZonedSubAcquire::Ok;
+        }
+        let zone = z.bucket_to_zone(b) as usize;
+        let sub = z.bucket_sub_idx(b);
+        if z.zone_unwritable(zone as u64) {
+            return ZonedSubAcquire::Busy;
+        }
+
+        let cell = &z.zone_sub[zone];
+        loop {
+            let cur = cell.load(Acquire);
+            if (cur & (SUB_STATE_OPEN | SUB_STATE_RESETTING)) != 0 || (cur & SUB_WP_MASK) != sub {
+                return ZonedSubAcquire::Busy;
+            }
+            if (cur & SUB_STATE_ZONE_OPEN) != 0 {
+                // Continuing an already-open physical zone: zero new open-zone slots needed
+                if cell.compare_exchange_weak(cur, cur | SUB_STATE_OPEN, AcqRel, Acquire).is_ok() {
+                    return ZonedSubAcquire::Ok;
+                }
+                continue;
+            }
+            // Opening a fresh physical zone: reserve an open_zones slot first
+            if limit != 0 {
+                let mut oz = z.open_zones.load(Acquire);
+                loop {
+                    if oz >= limit {
+                        return ZonedSubAcquire::NeedOpenSlot;
+                    }
+                    match z.open_zones.compare_exchange_weak(oz, oz + 1, AcqRel, Acquire) {
+                        Ok(_) => break,
+                        Err(actual) => oz = actual,
+                    }
+                }
+            } else {
+                z.open_zones.fetch_add(1, AcqRel);
+            }
+            let next = cur | SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN;
+            if cell.compare_exchange_weak(cur, next, AcqRel, Acquire).is_ok() {
+                return ZonedSubAcquire::Ok;
+            }
+            z.open_zones.fetch_sub(1, Release);
+        }
+    }
+
+    /// Release an unused sub-bucket (0 writes submitted).
+    pub fn zoned_sub_release_unused(&self, b: u64) {
+        let Some(z) = self.zoned() else { return };
+        if z.sub_buckets_per_zone <= 1 {
+            self.zoned_open_zone_put();
+            return;
+        }
+        let zone = z.bucket_to_zone(b) as usize;
+        let cell = &z.zone_sub[zone];
+        let released_zone = loop {
+            let cur = cell.load(Acquire);
+            let wp = cur & SUB_WP_MASK;
+            let (next, rel) = if wp == 0 {
+                (cur & !(SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN), (cur & SUB_STATE_ZONE_OPEN) != 0)
+            } else {
+                (cur & !SUB_STATE_OPEN, false)
+            };
+            if cell.compare_exchange_weak(cur, next, AcqRel, Acquire).is_ok() {
+                break rel;
+            }
+        };
+        if released_zone {
+            self.zoned_open_zone_put();
+        } else {
+            self.fs().allocator.open_buckets_events.wake();
+            self.alloc_wake();
+        }
+    }
+
+    /// Advance WP after a full sub-bucket (`written == sub_cap`) was written.
+    /// Returns `true` if the physical zone still needs an async `ZoneCloseAction::Finish`
+    /// (e.g. ZNS with `zone_cap < zone_sectors` on the last sub-bucket).
+    pub fn zoned_sub_advance_full(&self, b: u64) -> bool {
+        let Some(z) = self.zoned() else { return false };
+        let s = z.sub_buckets_per_zone;
+        if s <= 1 {
+            self.zoned_open_zone_put();
+            return false;
+        }
+        let zone = z.bucket_to_zone(b) as usize;
+        let next_wp = z.bucket_sub_idx(b) + 1;
+        if next_wp >= s {
+            if z.zone_cap.get(zone).copied().unwrap_or(z.zone_sectors as u32) < z.zone_sectors as u32 {
+                // Keep SUB_STATE_OPEN until async Finish completes
+                return true;
+            }
+            let prev = z.zone_sub[zone].swap(s, AcqRel);
+            if (prev & SUB_STATE_ZONE_OPEN) != 0 {
+                self.zoned_open_zone_put();
+            } else {
+                self.fs().allocator.open_buckets_events.wake();
+                self.alloc_wake();
+            }
+            self.fs().zoned_maybe_auto_defrag(self);
+            return false;
+        }
+        let cell = &z.zone_sub[zone];
+        loop {
+            let cur = cell.load(Acquire);
+            let next = (cur & !(SUB_WP_MASK | SUB_STATE_OPEN)) | next_wp;
+            if cell.compare_exchange_weak(cur, next, AcqRel, Acquire).is_ok() {
+                break;
+            }
+        }
+        self.fs().allocator.open_buckets_events.wake();
+        self.alloc_wake();
+        false
+    }
+
+    /// Complete `ZoneCloseAction::PadSub` for sub-bucket @b.
+    pub fn zoned_sub_pad_done(&self, b: u64) {
+        let Some(z) = self.zoned() else { return };
+        if z.sub_buckets_per_zone <= 1 {
+            self.zoned_open_zone_put();
+            return;
+        }
+        let zone = z.bucket_to_zone(b) as usize;
+        let next_wp = (z.bucket_sub_idx(b) + 1).min(z.sub_buckets_per_zone);
+        let cell = &z.zone_sub[zone];
+        loop {
+            let cur = cell.load(Acquire);
+            let next = (cur & !(SUB_WP_MASK | SUB_STATE_OPEN)) | next_wp;
+            if cell.compare_exchange_weak(cur, next, AcqRel, Acquire).is_ok() {
+                break;
+            }
+        }
+        self.fs().allocator.open_buckets_events.wake();
+        self.alloc_wake();
+    }
+
+    /// Complete `ZoneCloseAction::Finish` / `FinishQuarantine` for physical zone of @b.
+    pub fn zoned_sub_finish_done(&self, b: u64) {
+        let Some(z) = self.zoned() else { return };
+        if z.sub_buckets_per_zone <= 1 {
+            self.zoned_open_zone_put();
+            return;
+        }
+        let zone = z.bucket_to_zone(b) as usize;
+        let prev = z.zone_sub[zone].swap(z.sub_buckets_per_zone, AcqRel);
+        if (prev & SUB_STATE_ZONE_OPEN) != 0 {
+            self.zoned_open_zone_put();
+        } else {
+            self.fs().allocator.open_buckets_events.wake();
+            self.alloc_wake();
+        }
+    }
+
+    /// Mark physical @zone as resetting if no sub-bucket in it is open or resetting.
+    pub fn zoned_sub_try_start_reset(&self, zone: u64) -> bool {
+        let Some(z) = self.zoned() else { return false };
+        if z.sub_buckets_per_zone <= 1 {
+            return true;
+        }
+        let Some(cell) = z.zone_sub.get(zone as usize) else { return false };
+        loop {
+            let cur = cell.load(Acquire);
+            if (cur & (SUB_STATE_OPEN | SUB_STATE_RESETTING)) != 0 {
+                return false;
+            }
+            if cell.compare_exchange_weak(cur, cur | SUB_STATE_RESETTING, AcqRel, Acquire).is_ok() {
+                return true;
+            }
+        }
+    }
+
+    /// Complete a physical @zone reset (if @ok, reset `wp_sub = 0` and release open slot).
+    pub fn zoned_sub_reset_done(&self, zone: u64, ok: bool) {
+        let Some(z) = self.zoned() else { return };
+        if z.sub_buckets_per_zone <= 1 {
+            return;
+        }
+        let Some(cell) = z.zone_sub.get(zone as usize) else { return };
+        if ok {
+            let prev = cell.swap(0, AcqRel);
+            if (prev & SUB_STATE_ZONE_OPEN) != 0 {
+                self.zoned_open_zone_put();
+            } else {
+                self.fs().allocator.open_buckets_events.wake();
+                self.alloc_wake();
+            }
+        } else {
+            cell.fetch_and(!SUB_STATE_RESETTING, AcqRel);
+        }
+    }
+
+    /// Finish one idle hardware-open physical zone (`ZONE_OPEN && !SUB_OPEN`)
+    /// to free a hardware `open_zones` slot when hitting `effective_max_open`.
+    pub fn zoned_sub_reclaim_idle_open_zone(&self) -> bool {
+        let fs = self.fs();
+        if fs.opts().nochanges.get() {
+            return false;
+        }
+        let Some(z) = self.zoned() else { return false };
+        if z.sub_buckets_per_zone <= 1 {
+            return false;
+        }
+        let Some(ca_io) = fs.dev_get_ioref::<DevWriteRefKind>(self.dev_idx.into()) else {
+            return false;
+        };
+        let s = z.sub_buckets_per_zone;
+        for zone in u64::from(z.nr_conv_zones)..u64::from(z.nr_zones) {
+            let cell = &z.zone_sub[zone as usize];
+            let cur = cell.load(Acquire);
+            if (cur & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) != SUB_STATE_ZONE_OPEN {
+                continue;
+            }
+            if cell.compare_exchange(cur, cur | SUB_STATE_OPEN, AcqRel, Acquire).is_err() {
+                continue;
+            }
+            let sector = z.zone_start_sector(zone);
+            match blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Finish, sector, z.zone_sectors) {
+                Ok(()) => {
+                    fs.event_inc_trace(events::zoned_zone_finish, |out| {
+                        prt!(out, "dev {self} zone {zone} sector {sector} (idle reclaim)");
+                    });
+                }
+                Err(e) => {
+                    self.zoned_quarantine_zone(zone);
+                    fs.event_inc_trace(events::zoned_io_error, |out| {
+                        prt!(out, "dev {self} zone {zone} idle finish failed: {e}");
+                    });
+                }
+            }
+            let prev = cell.swap(s, AcqRel);
+            if (prev & SUB_STATE_ZONE_OPEN) != 0 {
+                self.zoned_open_zone_put();
+            }
+            return true;
+        }
+        false
     }
 
     pub(crate) fn zoned_enqueue_close(&self, o: &OpenBucketSlot, action: ZoneCloseAction) -> bool {
@@ -324,6 +784,9 @@ impl Dev {
         writeln!(out, "zoned: true");
         writeln!(out, "zone_sectors: {}", z.zone_sectors);
         writeln!(out, "zone_bytes: {}", z.zone_sectors << 9);
+        writeln!(out, "bucket_sectors: {}", self.mi.get().bucket_size);
+        writeln!(out, "sub_buckets_per_zone: {}", z.sub_buckets_per_zone);
+        writeln!(out, "ec_eligible: {}", self.is_zoned_ec_eligible());
         writeln!(out, "nr_zones: {}", z.nr_zones);
         writeln!(out, "nr_conv_zones: {}", z.nr_conv_zones);
         writeln!(out, "nr_swr_zones: {}", z.nr_zones.saturating_sub(z.nr_conv_zones));
@@ -338,8 +801,8 @@ impl Dev {
     }
 }
 
-/// Asynchronous worker that finishes partial SWR zones or resets uncommitted
-/// SWR zones before releasing their open_buckets_hash slots and open_zones count.
+/// Asynchronous worker that pads partial sub-buckets or finishes partial/failed
+/// SWR zones before releasing their open_buckets_hash slots and zone locks.
 pub(crate) fn zoned_close_work(ca: &Dev) {
     let fs = ca.fs();
     let Some(z) = ca.zoned() else { return };
@@ -359,44 +822,129 @@ pub(crate) fn zoned_close_work(ca: &Dev) {
 
         let o = fs.allocator.slot(ob_idx);
         let bucket = o.id().bucket();
+        let zone = z.bucket_to_zone(bucket);
+        let zone_sector = z.zone_start_sector(zone);
         let Some(action) = ZoneCloseAction::from_u8(o.zoned_close_action.get()) else {
-            ca.zoned_open_zone_put();
+            ca.zoned_sub_finish_done(bucket);
             fs.open_bucket_close_complete(ob_idx);
             continue;
         };
 
-        let sector = ca.bucket_to_sector(bucket);
+        if action == ZoneCloseAction::PadSub {
+            let written = o.zoned_sectors_written.load(Relaxed);
+            let sub_cap = ca.zoned_bucket_cap(bucket);
+            let pad_sectors = u64::from(sub_cap.saturating_sub(written));
+            let pad_start = ca.bucket_to_sector(bucket) + u64::from(written);
+            let mut padded_ok = false;
+
+            if !fs.opts().nochanges.get() && !ca.zoned_bucket_unwritable(bucket) {
+                if let Some(ca_io) = fs.dev_get_ioref::<DevWriteRefKind>(ca.dev_idx.into()) {
+                    match blkdev::zone_zero_pad(ca_io.bdev(), pad_start, pad_sectors) {
+                        Ok(()) => {
+                            padded_ok = true;
+                        }
+                        Err(e) => {
+                            fs.log().warn(message!(
+                                "zoned: dev {ca} zone {zone} sub-bucket {bucket} zero-pad ({pad_sectors} sectors) failed: {e}; finishing zone"));
+                            let _ = blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Finish, zone_sector, z.zone_sectors);
+                            ca.zoned_quarantine_zone(zone);
+                            fs.event_inc_trace(events::zoned_io_error, |out| {
+                                prt!(out, "dev {ca} zone {zone} PadSub failed: {e}");
+                            });
+                        }
+                    }
+                }
+            } else {
+                padded_ok = true;
+            }
+
+            if padded_ok {
+                ca.zoned_sub_pad_done(bucket);
+            } else {
+                ca.zoned_sub_finish_done(bucket);
+            }
+            fs.open_bucket_close_complete(ob_idx);
+            continue;
+        }
+
         if action == ZoneCloseAction::FinishQuarantine {
             fs.log().warn(message!(
-                "zoned: dev {ca} zone {bucket} had uncommitted write IO; finishing and quarantining until next verified recovery"));
+                "zoned: dev {ca} zone {zone} (bucket {bucket}) had uncommitted write IO; finishing and quarantining until next verified recovery"));
         }
 
         if !fs.opts().nochanges.get() && !ca.zoned_bucket_unwritable(bucket) {
             if let Some(ca_io) = fs.dev_get_ioref::<DevWriteRefKind>(ca.dev_idx.into()) {
-                match blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Finish, sector, z.zone_sectors) {
+                match blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Finish, zone_sector, z.zone_sectors) {
                     Ok(()) => {
                         fs.event_inc_trace(events::zoned_zone_finish, |out| {
-                            prt!(out, "dev {ca} zone {bucket} sector {sector}");
+                            prt!(out, "dev {ca} zone {zone} sector {zone_sector}");
                         });
                     }
                     Err(e) => {
-                        ca.zoned_quarantine_bucket(bucket);
+                        ca.zoned_quarantine_zone(zone);
                         fs.event_inc_trace(events::zoned_io_error, |out| {
-                            prt!(out, "dev {ca} zone {bucket} {action:?} failed: {e}");
+                            prt!(out, "dev {ca} zone {zone} {action:?} failed: {e}");
                         });
                         let mut msg = fs.log().msg();
-                        prt!(msg, "zoned: dev {ca} zone {bucket} {action:?} at sector {sector} failed: {e}\n");
+                        prt!(msg, "zoned: dev {ca} zone {zone} {action:?} at sector {zone_sector} failed: {e}\n");
                         fs.emergency_read_only(&mut msg);
                     }
                 }
             }
         }
         if action == ZoneCloseAction::FinishQuarantine {
-            ca.zoned_quarantine_bucket(bucket);
+            ca.zoned_quarantine_zone(zone);
         }
 
-        ca.zoned_open_zone_put();
+        ca.zoned_sub_finish_done(bucket);
         fs.open_bucket_close_complete(ob_idx);
+    }
+}
+
+/// Finish any remaining hardware-open physical zones on a sub-bucket device
+/// (called on clean shutdown / umount after all open buckets have been closed).
+fn zoned_finish_open_sub_zones(ca: &Dev) {
+    let fs = ca.fs();
+    if fs.opts().nochanges.get() {
+        return;
+    }
+    let Some(z) = ca.zoned() else { return };
+    if z.sub_buckets_per_zone <= 1 {
+        return;
+    }
+    let Some(ca_io) = fs.dev_get_ioref::<DevWriteRefKind>(ca.dev_idx.into()) else {
+        return;
+    };
+    let s = z.sub_buckets_per_zone;
+    for zone in u64::from(z.nr_conv_zones)..u64::from(z.nr_zones) {
+        let cell = &z.zone_sub[zone as usize];
+        let cur = cell.load(Acquire);
+        if (cur & SUB_STATE_ZONE_OPEN) == 0 || (cur & SUB_STATE_OPEN) != 0 {
+            continue;
+        }
+        if cell.compare_exchange(cur, cur | SUB_STATE_OPEN, AcqRel, Acquire).is_err() {
+            continue;
+        }
+        let sector = z.zone_start_sector(zone);
+        if !z.zone_unwritable(zone) {
+            match blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Finish, sector, z.zone_sectors) {
+                Ok(()) => {
+                    fs.event_inc_trace(events::zoned_zone_finish, |out| {
+                        prt!(out, "dev {ca} zone {zone} sector {sector} (shutdown)");
+                    });
+                }
+                Err(e) => {
+                    ca.zoned_quarantine_zone(zone);
+                    fs.event_inc_trace(events::zoned_io_error, |out| {
+                        prt!(out, "dev {ca} zone {zone} shutdown finish failed: {e}");
+                    });
+                }
+            }
+        }
+        let prev = cell.swap(s, AcqRel);
+        if (prev & SUB_STATE_ZONE_OPEN) != 0 {
+            ca.zoned_open_zone_put();
+        }
     }
 }
 
@@ -405,6 +953,7 @@ pub fn zoned_close_flush(fs: &Fs, ca: Option<&Dev>) {
     if let Some(ca) = ca {
         if ca.is_zoned() {
             zoned_close_work(ca);
+            zoned_finish_open_sub_zones(ca);
         }
         return;
     }
@@ -413,12 +962,13 @@ pub fn zoned_close_flush(fs: &Fs, ca: Option<&Dev>) {
         let Some(ca) = fs.dev_get_ioref::<DevWriteRefKind>(dev_idx) else { continue };
         if ca.is_zoned() {
             zoned_close_work(&ca);
+            zoned_finish_open_sub_zones(&ca);
         }
     }
 }
 
 /// Mount-time reconciliation between hardware zone write pointers/conditions
-/// and bcachefs's `Btree::alloc` state.
+/// and bcachefs's `Btree::alloc` state (handles both 1:1 and logical sub-bucket modes).
 pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
     if !fs.feature(SbFeature::zoned) {
         return Ok(());
@@ -446,41 +996,42 @@ pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
         let ca: &Dev = &ca_io;
         let Some(z) = ca.zoned() else { continue };
 
+        let s = z.sub_buckets_per_zone;
+        let conv_zones = u64::from(z.nr_conv_zones);
+        let conv_buckets = z.nr_conv_buckets();
+
         // Verify journal ring lives strictly inside conventional zones
-        let conv_end = u64::from(z.nr_conv_zones);
-        let bad_journal = ca.with_journal_ring(|r| r.buckets().iter().any(|&b| b >= conv_end));
+        let bad_journal = ca.with_journal_ring(|r| r.buckets().iter().any(|&b| b >= conv_buckets));
         if bad_journal {
-            fs.log().err(message!("zoned: dev {ca} has journal bucket(s) outside conventional zones (< {conv_end})"));
+            fs.log().err(message!("zoned: dev {ca} has journal bucket(s) outside conventional zones (< {conv_buckets})"));
             return Err(BchError::from(Errno::EINVAL));
         }
 
         let nbuckets = ca.mi.get().nbuckets;
-        let nr_swr = nbuckets.saturating_sub(conv_end) as u32;
-        if nr_swr == 0 {
+        let nr_swr_zones = u64::from(z.nr_zones).saturating_sub(conv_zones) as u32;
+        if nr_swr_zones == 0 || nbuckets <= conv_buckets {
             continue;
         }
 
         let mut actions: Vec<(u64, u64, ZoneCond, u64)> = Vec::new();
-        blkdev::report_zones(ca_io.bdev(), conv_end * z.zone_sectors, nr_swr, |zi, _idx| {
-            let b = zi.start / z.zone_sectors;
-            if (b as usize) < z.zone_flags.len() {
+        blkdev::report_zones(ca_io.bdev(), conv_zones * z.zone_sectors, nr_swr_zones, |zi, _idx| {
+            let zone = zi.start / z.zone_sectors;
+            if (zone as usize) < z.zone_flags.len() {
                 let mut f = if zi.zone_type.is_conventional() { ZONE_FLAG_CONV } else { 0 };
                 if zi.cond.is_offline() { f |= ZONE_FLAG_OFFLINE; }
                 if zi.cond.is_readonly() { f |= ZONE_FLAG_READONLY; }
-                z.zone_flags[b as usize].store(f, Relaxed);
+                z.zone_flags[zone as usize].store(f, Relaxed);
             }
             if zi.zone_type.is_seq_write_required() {
-                let _ = actions.push((b, zi.start, zi.cond, zi.wp));
+                let _ = actions.push((zone, zi.start, zi.cond, zi.wp));
             }
             Ok(())
         }).map_err(BchError::from)?;
 
-        // Single sequential scan of Btree::alloc over SWR zones (automatically
-        // merges dirty key_cache entries via KEY_CACHED) instead of O(nr_swr)
-        // independent btree descents on multi-10TB HM-SMR drives.
+        // Single sequential scan of Btree::alloc over all SWR buckets
         let mut alloc_entries: Vec<(u64, DataType, u32, u32, u32)> = Vec::new();
         {
-            let mut iter = BtreeIter::new(&trans, Btree::alloc, pos(u64::from(dev_idx), conv_end),
+            let mut iter = BtreeIter::new(&trans, Btree::alloc, pos(u64::from(dev_idx), conv_buckets),
                                           BtreeIterFlags::PREFETCH);
             let max_pos = pos(u64::from(dev_idx), nbuckets.saturating_sub(1));
             iter.for_each_max(&trans, max_pos, |_t, _, k| {
@@ -497,112 +1048,207 @@ pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
 
         let (mut resets, mut finishes, mut mismatches) = (0u32, 0u32, 0u32);
         let mut alloc_idx = 0usize;
-        for &(b, start, cond, wp) in &actions {
+
+        for &(zone, start, cond, wp) in &actions {
+            let first_b = z.zone_first_bucket(zone);
+            let end_b = (first_b + u64::from(s)).min(nbuckets);
+
             if cond.is_offline() || cond.is_readonly() {
-                fs.log().warn(message!("zoned: dev {ca} zone {b} is {:?}; marking unwritable", cond));
+                if s > 1 {
+                    z.zone_sub[zone as usize].store(s, Release);
+                }
+                fs.log().warn(message!("zoned: dev {ca} zone {zone} is {:?}; marking unwritable", cond));
                 continue;
             }
 
-            while alloc_idx < alloc_entries.len() && alloc_entries[alloc_idx].0 < b {
+            while alloc_idx < alloc_entries.len() && alloc_entries[alloc_idx].0 < first_b {
                 alloc_idx += 1;
             }
 
-            let (data_type, dirty_sectors, cached_sectors, stripe_sectors) =
-                if alloc_idx < alloc_entries.len() && alloc_entries[alloc_idx].0 == b {
-                    let (_, dt, dirty, cached, stripe) = alloc_entries[alloc_idx];
-                    (dt, dirty, cached, stripe)
-                } else if cond.is_empty()
-                    && trans.btree_key_cache_find(Btree::alloc, pos(u64::from(dev_idx), b)).is_none()
-                {
-                    continue;
-                } else {
-                    trans.lockrestart_do(|t| {
-                        let mut iter = BtreeIter::new(t, Btree::alloc, pos(u64::from(dev_idx), b),
-                                                      BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
-                        let Some(k) = iter.peek_slot(t)? else {
-                            return Ok((DataType::free, 0u32, 0u32, 0u32));
-                        };
-                        let a = alloc_to_v4(k);
-                        Ok((a.data_type(), a.dirty_sectors, a.cached_sectors, a.stripe_sectors))
-                    })?
-                };
+            // Aggregate state across all sub-buckets in [first_b, end_b)
+            let mut has_live = false;
+            let mut all_free = true;
+            let mut has_need_discard = false;
+            let mut any_live_sectors = false;
 
-            match data_type {
-                DataType::free => {
-                    if !cond.is_empty() {
-                        if !rw {
-                            fs.log().warn(message!("zoned: dev {ca} free zone {b} is non-empty ({:?}, wp={wp}) on ro mount", cond));
-                        } else if !allow_auto_reset {
-                            mismatches += 1;
-                            fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
-                                prt!(out, "dev {ca} zone {b} refusing recovery reset (alloc/backpointers damaged or norecovery)");
-                            });
-                            fs.log().err(message!(
-                                "zoned: refusing automatic ZONE_RESET on dev {ca} zone {b} ({:?}, wp={wp}): \
-                                 alloc/backpointers damaged or norecovery active; mount with -o ro,nochanges or run fsck",
-                                cond));
-                        } else if dirty_sectors != 0 || cached_sectors != 0 || stripe_sectors != 0 {
-                            mismatches += 1;
-                            fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
-                                prt!(out, "dev {ca} zone {b} free alloc has live sectors dirty={dirty_sectors} cached={cached_sectors} stripe={stripe_sectors}");
-                            });
-                            fs.log().err(message!(
-                                "zoned: refusing ZONE_RESET on dev {ca} zone {b}: alloc says free but \
-                                 dirty={dirty_sectors} cached={cached_sectors} stripe={stripe_sectors}"));
-                        } else {
-                            if !wb_flushed {
-                                trans.write_buffer_flush_sync()?;
-                                wb_flushed = true;
-                            }
-                            let bp_range = BackpointerPos::bucket_range(ca, pos(u64::from(dev_idx), b));
-                            let live_bp = trans.lockrestart_do(|t| {
-                                let mut iter = BtreeIter::new(t, Btree::backpointers, *bp_range.start(),
-                                                              BtreeIterFlags::empty());
-                                Ok(iter.peek(t)?.filter(|k| k.k.p <= *bp_range.end()).map(|k| k.k.p))
+            if s == 1 {
+                let (data_type, dirty_sectors, cached_sectors, stripe_sectors) =
+                    if alloc_idx < alloc_entries.len() && alloc_entries[alloc_idx].0 == first_b {
+                        let (_, dt, dirty, cached, stripe) = alloc_entries[alloc_idx];
+                        (dt, dirty, cached, stripe)
+                    } else if cond.is_empty()
+                        && trans.btree_key_cache_find(Btree::alloc, pos(u64::from(dev_idx), first_b)).is_none()
+                    {
+                        continue;
+                    } else {
+                        trans.lockrestart_do(|t| {
+                            let mut iter = BtreeIter::new(t, Btree::alloc, pos(u64::from(dev_idx), first_b),
+                                                          BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
+                            let Some(k) = iter.peek_slot(t)? else {
+                                return Ok((DataType::free, 0u32, 0u32, 0u32));
+                            };
+                            let a = alloc_to_v4(k);
+                            Ok((a.data_type(), a.dirty_sectors, a.cached_sectors, a.stripe_sectors))
+                        })?
+                    };
+                if dirty_sectors != 0 || cached_sectors != 0 || stripe_sectors != 0 {
+                    any_live_sectors = true;
+                }
+                match data_type {
+                    DataType::free => {}
+                    DataType::need_discard | DataType::need_gc_gens => {
+                        all_free = false;
+                        has_need_discard = true;
+                    }
+                    _ => {
+                        all_free = false;
+                        has_live = true;
+                    }
+                }
+            } else {
+                // Sub-bucket mode: inspect all entries in [first_b, end_b)
+                let mut i = alloc_idx;
+                while i < alloc_entries.len() && alloc_entries[i].0 < end_b {
+                    let (_, dt, dirty, cached, stripe) = alloc_entries[i];
+                    if dirty != 0 || cached != 0 || stripe != 0 {
+                        any_live_sectors = true;
+                    }
+                    match dt {
+                        DataType::free => {}
+                        DataType::need_discard | DataType::need_gc_gens => {
+                            all_free = false;
+                            has_need_discard = true;
+                        }
+                        _ => {
+                            all_free = false;
+                            has_live = true;
+                        }
+                    }
+                    i += 1;
+                }
+                // Also check key cache for any dirty alloc updates not yet flushed
+                if !cond.is_empty() || has_live {
+                    for b in first_b..end_b {
+                        if trans.btree_key_cache_find(Btree::alloc, pos(u64::from(dev_idx), b)).is_some() {
+                            let (dt, dirty, cached, stripe) = trans.lockrestart_do(|t| {
+                                let mut iter = BtreeIter::new(t, Btree::alloc, pos(u64::from(dev_idx), b),
+                                                              BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
+                                let Some(k) = iter.peek_slot(t)? else {
+                                    return Ok((DataType::free, 0u32, 0u32, 0u32));
+                                };
+                                let a = alloc_to_v4(k);
+                                Ok((a.data_type(), a.dirty_sectors, a.cached_sectors, a.stripe_sectors))
                             })?;
-                            if let Some(bp_pos) = live_bp {
-                                mismatches += 1;
-                                fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
-                                    prt!(out, "dev {ca} zone {b} free alloc has live backpointer at {bp_pos}");
-                                });
-                                fs.log().err(message!(
-                                    "zoned: refusing ZONE_RESET on dev {ca} zone {b}: alloc says free but \
-                                     live backpointer exists at {bp_pos}"));
-                            } else {
-                                if let Err(e) = blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Reset, start, z.zone_sectors) {
-                                    fs.event_inc(events::zoned_io_error);
-                                    fs.log().err(message!("zoned: recovery reset failed on dev {ca} zone {b}: {e}"));
-                                    return Err(BchError::from(e));
+                            if dirty != 0 || cached != 0 || stripe != 0 {
+                                any_live_sectors = true;
+                            }
+                            match dt {
+                                DataType::free => {}
+                                DataType::need_discard | DataType::need_gc_gens => {
+                                    all_free = false;
+                                    has_need_discard = true;
                                 }
-                                fs.event_inc_trace(events::zoned_recovery_reset, |out| {
-                                    prt!(out, "dev {ca} zone {b} cond {:?} wp {wp}", cond);
-                                });
-                                resets += 1;
+                                _ => {
+                                    all_free = false;
+                                    has_live = true;
+                                }
                             }
                         }
                     }
                 }
-                DataType::need_discard | DataType::need_gc_gens => {}
-                _ => {
-                    if cond.is_empty() {
+            }
+
+            if all_free {
+                if !cond.is_empty() {
+                    if !rw {
+                        if s > 1 { z.zone_sub[zone as usize].store(s, Release); }
+                        fs.log().warn(message!("zoned: dev {ca} free zone {zone} is non-empty ({:?}, wp={wp}) on ro mount", cond));
+                    } else if !allow_auto_reset {
                         mismatches += 1;
+                        if s > 1 { z.zone_sub[zone as usize].store(s, Release); }
                         fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
-                            prt!(out, "dev {ca} zone {b} alloc={data_type} but hw zone is EMPTY");
+                            prt!(out, "dev {ca} zone {zone} refusing recovery reset (alloc/backpointers damaged or norecovery)");
                         });
-                        fs.log().err(message!("zoned: WP mismatch on dev {ca} zone {b}: alloc={data_type} but hardware zone is EMPTY"));
-                    } else if cond.is_open_or_closed() {
-                        if rw {
-                            if let Err(e) = blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Finish, start, z.zone_sectors) {
+                        fs.log().err(message!(
+                            "zoned: refusing automatic ZONE_RESET on dev {ca} zone {zone} ({:?}, wp={wp}): \
+                             alloc/backpointers damaged or norecovery active; mount with -o ro,nochanges or run fsck",
+                            cond));
+                    } else if any_live_sectors {
+                        mismatches += 1;
+                        if s > 1 { z.zone_sub[zone as usize].store(s, Release); }
+                        fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
+                            prt!(out, "dev {ca} zone {zone} free alloc has live sectors");
+                        });
+                        fs.log().err(message!(
+                            "zoned: refusing ZONE_RESET on dev {ca} zone {zone}: alloc says free but live sectors present"));
+                    } else {
+                        if !wb_flushed {
+                            trans.write_buffer_flush_sync()?;
+                            wb_flushed = true;
+                        }
+                        let bp_start = *BackpointerPos::bucket_range(ca, pos(u64::from(dev_idx), first_b)).start();
+                        let bp_end = *BackpointerPos::bucket_range(ca, pos(u64::from(dev_idx), end_b - 1)).end();
+                        let live_bp = trans.lockrestart_do(|t| {
+                            let mut iter = BtreeIter::new(t, Btree::backpointers, bp_start,
+                                                          BtreeIterFlags::empty());
+                            Ok(iter.peek(t)?.filter(|k| k.k.p <= bp_end).map(|k| k.k.p))
+                        })?;
+                        if let Some(bp_pos) = live_bp {
+                            mismatches += 1;
+                            if s > 1 { z.zone_sub[zone as usize].store(s, Release); }
+                            fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
+                                prt!(out, "dev {ca} zone {zone} free alloc has live backpointer at {bp_pos}");
+                            });
+                            fs.log().err(message!(
+                                "zoned: refusing ZONE_RESET on dev {ca} zone {zone}: alloc says free but \
+                                 live backpointer exists at {bp_pos}"));
+                        } else {
+                            if let Err(e) = blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Reset, start, z.zone_sectors) {
                                 fs.event_inc(events::zoned_io_error);
-                                fs.log().err(message!("zoned: recovery finish failed on dev {ca} zone {b}: {e}"));
+                                fs.log().err(message!("zoned: recovery reset failed on dev {ca} zone {zone}: {e}"));
                                 return Err(BchError::from(e));
                             }
-                            fs.event_inc_trace(events::zoned_recovery_finish, |out| {
-                                prt!(out, "dev {ca} zone {b} cond {:?} wp {wp}", cond);
+                            if s > 1 { z.zone_sub[zone as usize].store(0, Release); }
+                            fs.event_inc_trace(events::zoned_recovery_reset, |out| {
+                                prt!(out, "dev {ca} zone {zone} cond {:?} wp {wp}", cond);
                             });
-                            finishes += 1;
+                            resets += 1;
                         }
                     }
+                } else if s > 1 {
+                    z.zone_sub[zone as usize].store(0, Release);
+                }
+            } else if !has_live && has_need_discard {
+                // All non-free sub-buckets are need_discard/need_gc_gens.
+                // Mark wp_sub=s if hardware is non-empty so discard will reset the whole zone.
+                if s > 1 {
+                    z.zone_sub[zone as usize].store(if cond.is_empty() { 0 } else { s }, Release);
+                }
+            } else {
+                // Zone contains live allocated data/stripes.
+                if cond.is_empty() {
+                    mismatches += 1;
+                    if s > 1 { z.zone_sub[zone as usize].store(s, Release); }
+                    fs.event_inc_trace(events::zoned_wp_mismatch, |out| {
+                        prt!(out, "dev {ca} zone {zone} has live alloc but hw zone is EMPTY");
+                    });
+                    fs.log().err(message!("zoned: WP mismatch on dev {ca} zone {zone}: live alloc but hardware zone is EMPTY"));
+                } else if cond.is_open_or_closed() {
+                    if rw {
+                        if let Err(e) = blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Finish, start, z.zone_sectors) {
+                            fs.event_inc(events::zoned_io_error);
+                            fs.log().err(message!("zoned: recovery finish failed on dev {ca} zone {zone}: {e}"));
+                            return Err(BchError::from(e));
+                        }
+                        fs.event_inc_trace(events::zoned_recovery_finish, |out| {
+                            prt!(out, "dev {ca} zone {zone} cond {:?} wp {wp}", cond);
+                        });
+                        finishes += 1;
+                    }
+                    if s > 1 { z.zone_sub[zone as usize].store(s, Release); }
+                } else if s > 1 {
+                    // Hardware zone is Full: no more sub-buckets allocatable until zone reset
+                    z.zone_sub[zone as usize].store(s, Release);
                 }
             }
         }
@@ -638,10 +1284,11 @@ impl crate::os::debugfs::DebugFile for ZonedZones {
             let Some(ca_io) = fs.dev_get_ioref::<DevWriteRefKind>(dev_idx) else { continue };
             let ca: &Dev = &ca_io;
             let Some(z) = ca.zoned() else { continue };
+            let s = z.sub_buckets_per_zone;
 
             let mut report: Vec<(u64, u8, u8, u64, u64)> = Vec::new();
             let _ = blkdev::report_zones(ca_io.bdev(), 0, z.nr_zones, |zi, _idx| {
-                let b = zi.start / z.zone_sectors;
+                let zone = zi.start / z.zone_sectors;
                 let zt = if zi.zone_type.is_conventional() { 1 } else { 2 };
                 let cond = match zi.cond {
                     ZoneCond::NotWp => 0,
@@ -655,7 +1302,7 @@ impl crate::os::debugfs::DebugFile for ZonedZones {
                     ZoneCond::Active => 0xFF,
                     ZoneCond::Unknown(v) => v,
                 };
-                let _ = report.push((b, zt, cond, zi.wp.saturating_sub(zi.start), zi.capacity));
+                let _ = report.push((zone, zt, cond, zi.wp.saturating_sub(zi.start), zi.capacity));
                 Ok(())
             });
 
@@ -664,25 +1311,33 @@ impl crate::os::debugfs::DebugFile for ZonedZones {
             out.print_each(|buf| {
                 if !printed_hdr {
                     printed_hdr = true;
-                    prt!(buf, "=== dev {dev_idx} ({ca}) zone_sectors={} nr_zones={} conv={} open={}/{} ===\n",
+                    prt!(buf, "=== dev {dev_idx} ({ca}) zone_sectors={} sub_per_zone={s} nr_zones={} conv={} open={}/{} ===\n",
                          z.zone_sectors, z.nr_zones, z.nr_conv_zones,
                          z.open_zones.load(Relaxed), z.effective_max_open);
                     return Ok(true);
                 }
-                let Some(&(b, zt, cond, wp_off, cap)) = report.get(idx) else {
+                let Some(&(zone, zt, cond, wp_off, cap)) = report.get(idx) else {
                     return Ok(false);
                 };
                 idx += 1;
-                let (dt, dirty) = trans.lockrestart_do(|t| {
-                    let mut iter = BtreeIter::new(t, Btree::alloc, pos(u64::from(dev_idx), b),
-                                                  BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
-                    let Some(k) = iter.peek_slot(t)? else { return Ok((DataType::free, 0u32)) };
-                    let a = alloc_to_v4(k);
-                    Ok((a.data_type(), a.dirty_sectors))
-                }).unwrap_or((DataType::free, 0));
-                let open = fs.bucket_is_open(dev_idx, b) as u8;
+                let first_b = z.zone_first_bucket(zone);
                 let kind = if zt == 1 { "CONV" } else { "SWR " };
-                prt!(buf, "  z={b:<6} {kind} cond=0x{cond:02x} wp={wp_off:<7}/{cap:<7} alloc={dt:<12} dirty={dirty:<7} open={open}\n");
+                if s <= 1 {
+                    let (dt, dirty) = trans.lockrestart_do(|t| {
+                        let mut iter = BtreeIter::new(t, Btree::alloc, pos(u64::from(dev_idx), first_b),
+                                                      BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
+                        let Some(k) = iter.peek_slot(t)? else { return Ok((DataType::free, 0u32)) };
+                        let a = alloc_to_v4(k);
+                        Ok((a.data_type(), a.dirty_sectors))
+                    }).unwrap_or((DataType::free, 0));
+                    let open = fs.bucket_is_open(dev_idx, first_b) as u8;
+                    prt!(buf, "  z={zone:<6} {kind} cond=0x{cond:02x} wp={wp_off:<7}/{cap:<7} alloc={dt:<12} dirty={dirty:<7} open={open}\n");
+                } else {
+                    let st = z.zone_sub.get(zone as usize).map_or(0, |a| a.load(Relaxed));
+                    let wp_sub = st & SUB_WP_MASK;
+                    let flags = st >> 16;
+                    prt!(buf, "  z={zone:<6} {kind} cond=0x{cond:02x} wp={wp_off:<7}/{cap:<7} wp_sub={wp_sub}/{s} flags=0x{flags:x}\n");
+                }
                 Ok(true)
             }).await?;
         }

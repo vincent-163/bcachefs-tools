@@ -245,6 +245,12 @@ pub fn zone_mgmt(bdev: &BlockDevice, op: crate::os::zoned::ZoneMgmtOp, sector: u
     })
 }
 
+pub fn zone_zero_pad(bdev: &BlockDevice, sector: u64, nr_sectors: u64) -> Result<(), Errno> {
+    ret_to_result_void(unsafe {
+        c::bch2_blkdev_zero_pad(core::ptr::from_ref(bdev).cast_mut(), sector, nr_sectors)
+    })
+}
+
 /// Its page cache dropped: invalidate_bdev().
 pub fn invalidate(bdev: &BlockDevice) {
     unsafe { c::invalidate_bdev(core::ptr::from_ref(bdev).cast_mut()) }

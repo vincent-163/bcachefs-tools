@@ -142,6 +142,13 @@ impl<'f> TransAttempt<'_, 'f> {
             }
 
             if req.nr_effective < u32::from(req.nr_replicas) && req.bits.ec() {
+                if fs.ec.single_write.load(Relaxed) &&
+                   req.nr_effective >= 1 &&
+                   req.ptrs.iter().any(|i| !i.get(fs).ec.load(Relaxed).is_null()) {
+                    // Single-write EC mode: skip extra staging replicas; parity
+                    // is written once from the in-memory stripe buffer on seal.
+                    break;
+                }
                 if req.flags.contains(WriteFlags::must_ec) {
                     return fs.throw(Errcode::ec_alloc_failed_no_usable_block);
                 }

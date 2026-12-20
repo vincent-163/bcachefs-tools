@@ -491,6 +491,14 @@ int bch2_blkdev_zone_mgmt(struct block_device *bdev, u32 op, u64 sector, u64 nr_
 #endif
 }
 
+int bch2_blkdev_zero_pad(struct block_device *bdev, u64 sector, u64 nr_sectors)
+{
+	if (!nr_sectors)
+		return 0;
+	return blkdev_issue_zeroout(bdev, sector, nr_sectors, GFP_NOIO,
+				    BLKDEV_ZERO_NOUNMAP);
+}
+
 /* For os/linux_kernel/workqueue.rs: alloc_workqueue() is a macro, its name a format */
 struct workqueue_struct *bch2_alloc_workqueue(const char *name, unsigned flags, int max_active)
 {

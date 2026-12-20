@@ -163,11 +163,23 @@ pub fn format(
                              (Member::BUCKET_SIZE_SECTORS_MAX as u64) << 9));
             }
             let zone_bytes = zone_sectors << 9;
-            if let Some(req_bs) = dev.opts.bucket_size && u64::from(req_bs) != zone_bytes {
-                die(&format!("{}: zoned device requires bucket_size == zone_size ({} bytes), got {} bytes",
-                             dev.path.to_string_lossy(), zone_bytes, req_bs));
-            }
-            dev.opts.set_bucket_size(zone_bytes as u32);
+            let bucket_bytes = if let Some(req_bs) = dev.opts.bucket_size {
+                let req_bytes = u64::from(req_bs);
+                if req_bytes == 0 || req_bytes > zone_bytes || zone_bytes % req_bytes != 0 {
+                    die(&format!("{}: zoned device bucket_size ({req_bytes} bytes) must evenly divide zone_size ({zone_bytes} bytes)",
+                                 dev.path.to_string_lossy()));
+                }
+                let sub_per_zone = zone_bytes / req_bytes;
+                if sub_per_zone > u64::from(u16::MAX) {
+                    die(&format!("{}: zoned device has too many sub-buckets per zone ({sub_per_zone} > {})",
+                                 dev.path.to_string_lossy(), u16::MAX));
+                }
+                req_bytes
+            } else {
+                dev.opts.set_bucket_size(zone_bytes as u32);
+                zone_bytes
+            };
+            let sub_per_zone = zone_bytes / bucket_bytes;
 
             let mut nr_conv: u32 = 0;
             let mut saw_non_conv = false;
@@ -190,9 +202,9 @@ pub fn format(
             let data_allowed = dev.opts.data_allowed.unwrap_or(bcachefs_kernel::opts::DEFAULTS.data_allowed);
             let needs_meta = data_allowed.has(bcachefs_kernel::format::DataType::journal)
                 || data_allowed.has(bcachefs_kernel::format::DataType::btree);
-            if needs_meta && nr_conv < 10 {
-                die(&format!("{}: zoned device has only {nr_conv} conventional zones (need >= 10 for superblock + journal + btree); use --data_allowed=user with a separate metadata device",
-                             dev.path.to_string_lossy()));
+            if needs_meta && u64::from(nr_conv) * sub_per_zone < 10 {
+                die(&format!("{}: zoned device has only {nr_conv} conventional zones ({} buckets, need >= 10 for superblock + journal + btree); use --data_allowed=user with a separate metadata device",
+                             dev.path.to_string_lossy(), u64::from(nr_conv) * sub_per_zone));
             }
 
             dev.zoned = true;
@@ -206,8 +218,11 @@ pub fn format(
     }
 
     let all_zoned = !dev_slice.is_empty() && dev_slice.iter().all(|d| d.zoned);
-    if all_zoned && fs_opts.erasure_code == Some(true) {
-        die("erasure coding is not supported on all-zoned HM-SMR filesystems");
+    let any_ec_eligible = dev_slice.iter().any(|d| {
+        !d.zoned || d.opts.bucket_size.is_some_and(|bs| (u64::from(bs) >> 9) <= u64::from(u16::MAX))
+    });
+    if all_zoned && !any_ec_eligible && fs_opts.erasure_code == Some(true) {
+        die("erasure coding on all-zoned HM-SMR filesystems requires logical sub-buckets (--bucket_size <= 32M dividing zone_size)");
     }
 
     let block_size = fs_opts.block_size.unwrap_or_else(|| pick_block_size(dev_slice) as u16);

@@ -371,6 +371,10 @@ pub fn zone_mgmt(bdev: &BlockDevice, op: crate::os::zoned::ZoneMgmtOp, sector: u
     zone_mgmt_fd(bdev.fd(), op, sector, nr_sectors)
 }
 
+pub fn zone_zero_pad(_bdev: &BlockDevice, _sector: u64, _nr_sectors: u64) -> Result<(), Errno> {
+    Ok(())
+}
+
 /// Its page cache dropped: userspace has none.
 pub fn invalidate(_bdev: &BlockDevice) {}
 

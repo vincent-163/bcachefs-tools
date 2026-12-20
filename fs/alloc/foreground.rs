@@ -249,6 +249,7 @@ nest! {
         /* Zoned SWR tracking & intrusive async-close queue link */
         pub zoned_io_submitted: core::sync::atomic::AtomicBool,
         pub zoned_sectors_written: core::sync::atomic::AtomicU32,
+        pub zoned_ec_next_sector: core::sync::atomic::AtomicU32,
         pub zoned_close_next: Volatile<Option<OpenBucketIdx>>,
         pub zoned_close_action: Volatile<u8>,
     }
@@ -810,15 +811,45 @@ impl Fs {
             return Ok(None);
         }
 
-        // Enforce hardware max_open_zones / max_active_zones budget for SWR zones
+        // Enforce hardware max_open_zones / max_active_zones budget and
+        // per-zone sequential sub-bucket exclusivity for SWR zones
         let is_swr = ca.is_swr_bucket(bucket);
         if is_swr && let Some(z) = ca.zoned() {
-            if z.effective_max_open != 0 {
-                let limit = if req.watermark >= Watermark::copygc || z.effective_max_open <= 1 {
-                    z.effective_max_open
-                } else {
-                    z.effective_max_open - 1
-                };
+            let limit = if z.effective_max_open == 0 {
+                0
+            } else if req.watermark >= Watermark::copygc || z.effective_max_open <= 1 {
+                z.effective_max_open
+            } else {
+                z.effective_max_open - 1
+            };
+
+            if z.sub_buckets_per_zone > 1 {
+                match ca.zoned_sub_acquire(bucket, limit) {
+                    crate::init::zoned::ZonedSubAcquire::Ok => {}
+                    crate::init::zoned::ZonedSubAcquire::Busy => {
+                        req.counters.skipped_open += 1;
+                        return Ok(None);
+                    }
+                    crate::init::zoned::ZonedSubAcquire::NeedOpenSlot => {
+                        let evict_idx = a.partial(&g).enumerate()
+                            .find(|(_, ob)| ob.id().dev() == dev && ca.is_swr_bucket(ob.id().bucket()))
+                            .map(|(i, _)| i);
+                        let evicted = evict_idx.map(|i| self.open_buckets_partial_take(&mut g, i));
+                        let blocked = req.block_on(self, Blocked::OpenBuckets);
+                        drop(g);
+                        drop(evicted);
+                        if ca.zoned_sub_reclaim_idle_open_zone() ||
+                           (limit != 0 && z.open_zones.load(core::sync::atomic::Ordering::Acquire) < limit) {
+                            self.allocator.open_buckets_events.wake();
+                        }
+                        self.event_inc(crate::debug::trace::events::zoned_open_zone_wait);
+                        return Err(self.err(match blocked {
+                            true  => Errcode::open_bucket_alloc_blocked,
+                            false => Errcode::open_buckets_empty,
+                        }));
+                    }
+                }
+            } else if limit != 0 {
                 if z.open_zones.load(core::sync::atomic::Ordering::Acquire) >= limit {
                     // Evict an idle partial SWR bucket on this device (if any) to free a slot
                     let evict_idx = a.partial(&g).enumerate()
@@ -852,6 +883,7 @@ impl Fs {
         ob.data_type.set(0);
         ob.zoned_io_submitted.store(false, Relaxed);
         ob.zoned_sectors_written.store(0, Relaxed);
+        ob.zoned_ec_next_sector.store(0, Relaxed);
         ob.zoned_close_next.set(None);
         ob.zoned_close_action.set(0);
         {
@@ -907,23 +939,38 @@ impl Fs {
         if ca.is_swr_bucket(bucket) {
             let io_submitted = o.zoned_io_submitted.load(Relaxed);
             let written = o.zoned_sectors_written.load(Relaxed);
-            let zone_cap = ca.zoned_bucket_cap(bucket);
-            let action = if !io_submitted {
-                None
-            } else if counted == DataType::free {
-                Some(crate::init::zoned::ZoneCloseAction::FinishQuarantine)
-            } else if written < zone_cap {
-                Some(crate::init::zoned::ZoneCloseAction::Finish)
-            } else {
-                None
-            };
+            let sub_cap = ca.zoned_bucket_cap(bucket);
+            let sub_per_zone = ca.zoned_sub_per_zone();
 
-            if let Some(action) = action {
+            if !io_submitted {
+                ca.zoned_sub_release_unused(bucket);
+            } else if counted == DataType::free {
+                if ca.zoned_enqueue_close(o, crate::init::zoned::ZoneCloseAction::FinishQuarantine) {
+                    return;
+                }
+                ca.zoned_sub_finish_done(bucket);
+            } else if written < sub_cap {
+                let is_last_sub = ca.zoned()
+                    .is_none_or(|z| z.bucket_sub_idx(bucket) + 1 >= sub_per_zone);
+                let action = if sub_per_zone > 1 && !is_last_sub {
+                    crate::init::zoned::ZoneCloseAction::PadSub
+                } else {
+                    crate::init::zoned::ZoneCloseAction::Finish
+                };
                 if ca.zoned_enqueue_close(o, action) {
                     return;
                 }
+                if action == crate::init::zoned::ZoneCloseAction::PadSub {
+                    ca.zoned_sub_pad_done(bucket);
+                } else {
+                    ca.zoned_sub_finish_done(bucket);
+                }
+            } else if ca.zoned_sub_advance_full(bucket) {
+                if ca.zoned_enqueue_close(o, crate::init::zoned::ZoneCloseAction::Finish) {
+                    return;
+                }
+                ca.zoned_sub_finish_done(bucket);
             }
-            ca.zoned_open_zone_put();
         }
 
         self.open_bucket_close_complete_inner(o, counted, fast);

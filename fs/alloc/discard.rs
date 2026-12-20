@@ -501,21 +501,61 @@ impl<'a> Worker<'a> {
         };
 
         let is_swr = ca.is_swr_bucket(bucket.offset);
+        let mut claim_bucket = bucket;
+        let mut reset_zone_idx: Option<u64> = None;
         if is_swr {
             if fs.opts.nochanges.get() || ca.zoned_bucket_unwritable(bucket.offset) {
                 return Ok(());
             }
             let (dirty, cached, stripe) = (a.v().dirty_sectors, a.v().cached_sectors, a.v().stripe_sectors);
             if dirty != 0 || cached != 0 || stripe != 0 {
-                let zone_idx = bucket.offset;
+                let b_off = bucket.offset;
+                let zone_idx = ca.zoned().map_or(b_off, |z| z.bucket_to_zone(b_off));
                 fs.event_inc(events::zoned_wp_mismatch);
                 let mut msg = fs.log().msg();
-                prt!(msg, "zoned: refusing REQ_OP_ZONE_RESET on dev {} zone {} with live sectors \
+                prt!(msg, "zoned: refusing REQ_OP_ZONE_RESET on dev {} zone {} (bucket {}) with live sectors \
                      (dirty={} cached={} stripe={})\n{}",
-                     &*ca, zone_idx, dirty, cached, stripe,
+                     &*ca, zone_idx, b_off, dirty, cached, stripe,
                      a.as_sc().to_text(fs));
                 fs.emergency_read_only(&mut msg);
                 return fs.throw(Errcode::emergency_ro);
+            }
+
+            // Logical sub-bucket mode (`sub_buckets_per_zone > 1`): a physical
+            // zone can ONLY be reset when EVERY sub-bucket in the zone is empty
+            // (need_discard or free, 0 live sectors, 0 open buckets).
+            if let Some(z) = ca.zoned().filter(|z| z.sub_buckets_per_zone > 1) {
+                let zone = z.bucket_to_zone(bucket.offset);
+                let first_b = z.zone_first_bucket(zone);
+                let end_b = (first_b + u64::from(z.sub_buckets_per_zone)).min(ca.mi.get().nbuckets);
+                let dev_u32 = bucket.inode as u32;
+
+                // Verify every sub-bucket in this physical zone is reclaimable
+                for sb in first_b..end_b {
+                    if fs.bucket_is_open(dev_u32, sb) {
+                        return Ok(());
+                    }
+                    if sb == bucket.offset {
+                        continue;
+                    }
+                    let mut siter = BtreeIter::new(t, Btree::alloc, pos(bucket.inode, sb),
+                                                   BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
+                    let Some(sk) = siter.peek_slot(t)? else { continue };
+                    let sa = alloc_to_v4(sk);
+                    if sa.dirty_sectors != 0 || sa.cached_sectors != 0 || sa.stripe_sectors != 0 {
+                        return Ok(());
+                    }
+                    match sa.data_type() {
+                        DataType::free | DataType::need_discard => {}
+                        _ => return Ok(()),
+                    }
+                }
+
+                if !ca.zoned_sub_try_start_reset(zone) {
+                    return Ok(());
+                }
+                claim_bucket = pos(bucket.inode, first_b);
+                reset_zone_idx = Some(zone);
             }
         } else if !discard_opt_enabled(fs, &ca) ||
                   blkdev::max_discard_sectors(ca.bdev()) == 0 ||
@@ -524,7 +564,7 @@ impl<'a> Worker<'a> {
         }
 
         let issued = match self.g.try_get() {
-            Ok(r) => Discard::claim(ca, bucket, self.fastpath, is_swr).map(|d| (r, d)),
+            Ok(r) => Discard::claim(ca.clone(), claim_bucket, self.fastpath, is_swr).map(|d| (r, d)),
             Err(_) => Err(NotAdded::Full(fs.err(Errcode::ENOMEM_discard_scope))),
         };
         match issued {
@@ -534,7 +574,12 @@ impl<'a> Worker<'a> {
                 self.count(DiscardCount::discarded, bucket_size);
                 Ok(())
             }
-            Err(n) => self.refused(n, bucket_size),
+            Err(n) => {
+                if let Some(zone) = reset_zone_idx {
+                    ca.zoned_sub_reset_done(zone, false);
+                }
+                self.refused(n, bucket_size)
+            }
         }
     }
 
@@ -583,10 +628,12 @@ impl<'a> Worker<'a> {
         let mut ret = Ok(());
         for d in done {
             let bucket = u64_to_bucket(d.dev_bucket);
-            let zone_idx = bucket.offset;
+            let zone_idx = d.ca.zoned().map_or(bucket.offset, |z| z.bucket_to_zone(bucket.offset));
+            let sub_per_zone = d.ca.zoned_sub_per_zone();
             if d.is_zone_reset {
                 if let Err(st) = d.status {
-                    d.ca.zoned_quarantine_bucket(zone_idx);
+                    d.ca.zoned_quarantine_zone(zone_idx);
+                    d.ca.zoned_sub_reset_done(zone_idx, false);
                     fs.event_inc(events::zoned_io_error);
                     let mut msg = fs.log().msg();
                     prt!(msg, "zoned: REQ_OP_ZONE_RESET failed on dev {} zone {} (status {:?}); \
@@ -599,13 +646,32 @@ impl<'a> Worker<'a> {
                     prt!(out, "dev {} zone {}", &*d.ca, zone_idx);
                 });
             }
-            ret = trans.lockrestart_do(|t| {
-                let mut iter = BtreeIter::new(t, Btree::alloc, bucket,
-                                              BtreeIterFlags::CACHED | BtreeIterFlags::INTENT);
-                let k = iter.peek_slot(t)?.expect("a slot always has a key");
-                let a = t.alloc_to_v4_mut(k)?;
-                self.mark_free_key(t, &iter, a)
-            }).and(ret);
+            if d.is_zone_reset && sub_per_zone > 1 {
+                let first_b = bucket.offset;
+                let end_b = (first_b + u64::from(sub_per_zone)).min(d.ca.mi.get().nbuckets);
+                for sb in first_b..end_b {
+                    let sb_pos = pos(bucket.inode, sb);
+                    ret = trans.lockrestart_do(|t| {
+                        let mut iter = BtreeIter::new(t, Btree::alloc, sb_pos,
+                                                      BtreeIterFlags::CACHED | BtreeIterFlags::INTENT);
+                        let k = iter.peek_slot(t)?.expect("a slot always has a key");
+                        if alloc_to_v4(k).data_type() != DataType::need_discard {
+                            return Ok(());
+                        }
+                        let a = t.alloc_to_v4_mut(k)?;
+                        self.mark_free_key(t, &iter, a)
+                    }).and(ret);
+                }
+                d.ca.zoned_sub_reset_done(zone_idx, true);
+            } else {
+                ret = trans.lockrestart_do(|t| {
+                    let mut iter = BtreeIter::new(t, Btree::alloc, bucket,
+                                                  BtreeIterFlags::CACHED | BtreeIterFlags::INTENT);
+                    let k = iter.peek_slot(t)?.expect("a slot always has a key");
+                    let a = t.alloc_to_v4_mut(k)?;
+                    self.mark_free_key(t, &iter, a)
+                }).and(ret);
+            }
         }
         ret
     }
@@ -938,8 +1004,8 @@ fn invalidate_one_bp(t: &TransAttempt<'_, '_>, ca: &Dev, bp: BkeySC<'_, Backpoin
 /// data - it only shrinks keys - so it mustn't wait behind a reserve for a
 /// btree node. It's what copygc's btree node allocations get
 /// (btree_update_set_watermark_hipri()), and no bucket reserve is below it.
-fn invalidate_one_bucket_by_bps(trans: &BtreeTrans<'_>, ca: &Dev, bucket: Bpos, generation: u8,
-                                last_flushed: &mut WbMaybeFlush) -> Result<(), BchError>
+pub(crate) fn invalidate_one_bucket_by_bps(trans: &BtreeTrans<'_>, ca: &Dev, bucket: Bpos, generation: u8,
+                                           last_flushed: &mut WbMaybeFlush) -> Result<(), BchError>
 {
     let res = DiskReservation::new(trans.fs());
     let bp_range = BackpointerPos::bucket_range(ca, bucket);

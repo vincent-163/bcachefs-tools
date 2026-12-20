@@ -117,14 +117,15 @@ fn opt_hook_pre_set(fs: &Fs, ca: Option<&Dev>, inum: u64, v: OptValue, change: b
         }
         OptValue::erasure_code(true) => {
             if fs.feature(SbFeature::zoned) {
-                let has_non_zoned = fs.online_members().any(|ca| !ca.is_zoned());
-                if !has_non_zoned {
-                    fs.log().err(crate::message!("erasure coding is not supported on all-zoned HM-SMR filesystems"));
+                let has_ec_eligible = fs.online_members().any(|ca| ca.is_zoned_ec_eligible());
+                if !has_ec_eligible {
+                    fs.log().err(crate::message!(
+                        "erasure coding on all-zoned HM-SMR filesystems requires logical sub-buckets (bucket_size <= 32M)"));
                     return Err(BchError::from(crate::util::errno::Errno::EINVAL));
                 }
                 if change {
                     fs.log().info(crate::message!(
-                        "erasure coding enabled on hybrid zoned filesystem; zoned/HM-SMR devices are excluded from EC stripes"));
+                        "erasure coding enabled on zoned filesystem (only non-zoned and sub-bucket zoned devices <= 32M participate in EC stripes)"));
                 }
             }
             fs.check_set_feature(SbFeature::ec);

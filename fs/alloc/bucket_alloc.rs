@@ -260,9 +260,12 @@ impl TransAttempt<'_, '_> {
                 return Ok(None);
             }
 
-            if ca.zoned_bucket_unwritable(b) {
-                iter.advance();
-                continue;
+            if !ca.zoned_can_alloc_bucket(b) {
+                if let Some(next_b) = ca.zoned_next_alloc_bucket(b, 0, range_max, true) {
+                    iter.set_pos(pos(ca.dev_idx.into(), next_b));
+                    continue;
+                }
+                return Ok(None);
             }
 
             if req.btree_bitmap_mismatch(ca, b) {
@@ -350,13 +353,12 @@ impl TransAttempt<'_, '_> {
 
             req.counters.buckets_seen += 1;
 
-            if ca.zoned_bucket_unwritable(b) {
-                p = match forwards {
-                    true                 => cand + 1,
-                    false if cand == min => return Ok(None),
-                    false                => cand - 1,
-                };
-                continue;
+            if !ca.zoned_can_alloc_bucket(b) {
+                if let Some(next_b) = ca.zoned_next_alloc_bucket(b, range_min, range_max, forwards) {
+                    p = genbits | next_b;
+                    continue;
+                }
+                return Ok(None);
             }
 
             if req.btree_bitmap_mismatch(ca, b) {
@@ -466,12 +468,41 @@ impl TransAttempt<'_, '_> {
         Ok(best)
     }
 
+    /// Fast-path for logical sub-bucket zoned devices: continue packing into an
+    /// already-open physical SWR zone (`ZONE_OPEN && !SUB_OPEN`) before opening
+    /// a new physical zone.
+    fn bucket_alloc_zoned_open_sub(&self, ca: &Dev, req: &mut AllocRequest)
+        -> Result<Option<OpenBucket>, BchError>
+    {
+        if ca.zoned_sub_per_zone() <= 1 ||
+           matches!(req.data_type, DataType::btree | DataType::journal | DataType::sb) {
+            return Ok(None);
+        }
+        let Some(b) = ca.zoned_sub_pick_open_bucket() else { return Ok(None) };
+        let fs = self.fs();
+        let p = pos(ca.dev_idx.into(), b);
+        let mut citer = BtreeIter::new(self, Btree::alloc, p,
+            BtreeIterFlags::CACHED | BtreeIterFlags::NOPRESERVE | BtreeIterFlags::COMMITTED);
+        let Some(k) = citer.peek_slot(self)? else { return Ok(None) };
+        let a = alloc_to_v4(k);
+        if a.data_type() == DataType::free &&
+           fs.may_alloc_bucket(req, p) &&
+           fs.may_alloc_bucket_journal_seq(req, a.journal_seq_empty) {
+            return fs.try_alloc_bucket(ca, req, b, a.generation);
+        }
+        Ok(None)
+    }
+
     /// From the freespace btree - by @req.target_frac if it has one - or the
     /// alloc btree before freespace is initialized; then with the btree
     /// bitmap ignored, and before check_alloc_info, from the alloc btree.
     fn bucket_alloc_from(&self, ca: &Dev, req: &mut AllocRequest, mut freespace: bool)
         -> Result<Option<OpenBucket>, BchError>
     {
+        if let Some(ob) = self.bucket_alloc_zoned_open_sub(ca, req)? {
+            return Ok(Some(ob));
+        }
+
         loop {
             let ob = match (freespace, req.target_frac != 0) {
                 (true, true)  => self.bucket_alloc_target(ca, req)?,

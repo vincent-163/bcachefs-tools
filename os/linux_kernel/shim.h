@@ -96,6 +96,7 @@ typedef int (*bch2_report_zone_cb)(u64 start, u64 len, u64 capacity, u64 wp,
 int bch2_blkdev_report_zones(struct block_device *bdev, u64 sector, u32 nr_zones,
 			     bch2_report_zone_cb cb, void *data);
 int bch2_blkdev_zone_mgmt(struct block_device *bdev, u32 op, u64 sector, u64 nr_sectors);
+int bch2_blkdev_zero_pad(struct block_device *bdev, u64 sector, u64 nr_sectors);
 struct workqueue_struct *bch2_alloc_workqueue(const char *name, unsigned flags, int max_active);
 void bch2_set_worker_desc(const char *desc);
 struct task_struct *bch2_kthread_create(int (*fn)(void *), void *data, const char *name);

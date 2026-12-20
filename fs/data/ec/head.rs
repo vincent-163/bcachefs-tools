@@ -148,7 +148,7 @@ impl Fs {
 
         let all = devs;
         for ca in self.devs_rcu_in(all.iter_ones(), &rcu)
-            .filter(|ca| ca.mi.get().durability == 0 || ca.is_zoned())
+            .filter(|ca| ca.mi.get().durability == 0 || !ca.is_zoned_ec_eligible())
         {
             devs.set(ca.dev_idx.into(), false);
         }
@@ -226,7 +226,7 @@ impl Fs {
             // not rw_durability(): a device leaves that going offline
             if mi.state == MemberState::rw &&
                mi.durability != 0 &&
-               !ca.is_zoned() &&
+               ca.is_zoned_ec_eligible() &&
                mi.data_allowed.contains(DataType::user.into()) &&
                u32::from(mi.bucket_size) == blocksize
             {

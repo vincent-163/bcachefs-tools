@@ -24,7 +24,7 @@ use crate::new_lock;
 use crate::util::{futex::EventCount, refcount::Budget};
 use crate::os::{bio::BioSet, workqueue::{ReffedWork, Workqueue, WqFlags}};
 use crate::data_structures::{cuckoo::{Cuckoo, IterableCuckoo}, genradix::SharedGenRadix};
-use core::sync::atomic::{AtomicI64, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use cstruct_macros::{placed, MaybeZeroable, Init, TypeInfo};
 use pin_init::pin_data;
 use delete::delete_empty_stripes;
@@ -80,6 +80,12 @@ pub struct FsEc {
     #[pin]
     pub(crate) rebalance_work: ReffedWork<ec_rebalance_work, crate::field!(super.writes)>,
     pub(crate) rebalance: EcRebalanceStats,
+
+    /// Single-write EC mode: when true, EC foreground writes place only the
+    /// EC data block (skipping extra staging replicas); parity is written once
+    /// from the in-memory stripe buffer when the stripe seals (~1 + 1/N WA).
+    #[init(AtomicBool::new(true))]
+    pub single_write: AtomicBool,
 
     #[pin]
     #[init(BioSet::new(1))]

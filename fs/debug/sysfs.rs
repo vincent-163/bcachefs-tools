@@ -88,6 +88,28 @@ const INTERNAL: &[Attr<Fs, BchError>] = &gated(started, [
     Attr::ro(c"open_buckets_partial",   |c, out| c.open_buckets_partial_to_text(out)),
     Attr::ro(c"discards",               |c, out| c.discards_to_text(out)),
     Attr::ro(c"ec_rebalance_status",    |c, out| c.ec_rebalance_status_to_text(out)),
+    Attr::rw(c"ec_single_write",        |c, out| {
+                                            writeln!(out, "{}", u8::from(c.ec.single_write.load(core::sync::atomic::Ordering::Relaxed)));
+                                        },
+                                        |c, s| {
+                                            let v: u64 = parse_int(s)?;
+                                            c.ec.single_write.store(v != 0, core::sync::atomic::Ordering::Relaxed);
+                                            Ok(())
+                                        }),
+    Attr::rw(c"ec_rebalance_zoned_defrag", |c, out| {
+                                            writeln!(out, "{}", c.ec.rebalance.effective_zoned_max_live_pct());
+                                        },
+                                        |c, s| {
+                                            c.set_ec_rebalance_zoned_defrag(parse_int(s)?);
+                                            Ok(())
+                                        }),
+    Attr::rw(c"zoned_defrag_auto_free_pct", |c, out| {
+                                            writeln!(out, "{}", c.ec.rebalance.effective_zoned_auto_free_pct());
+                                        },
+                                        |c, s| {
+                                            c.set_zoned_defrag_auto_free_pct(parse_int(s)?);
+                                            Ok(())
+                                        }),
     Attr::ro(c"nocow_lock_table",       |c, out| c.nocow_locks.to_text(out)),
     Attr::ro(c"replicas",               |c, out| c.replicas.read().to_text(out)),
     Attr::ro(c"io_timers_read",         |c, out| c.io_clock[READ].to_text(out)),
@@ -105,6 +127,7 @@ const INTERNAL: &[Attr<Fs, BchError>] = &gated(started, [
     Attr::wo(c"trigger_reconcile_pending_wakeup", |c, _| c.reconcile_pending_wakeup()),
     Attr::wo(c"trigger_copygc",         |c, _| Ok(c.copygc_trigger())),
     Attr::wo(c"trigger_ec_rebalance",   |c, s| c.trigger_ec_rebalance(parse_int(s)?)),
+    Attr::wo(c"trigger_zoned_defrag",   |c, s| c.trigger_zoned_defrag(parse_int(s)?)),
     Attr::rw(c"logged_op_fail_next",    |c, out| c.logged_op_fail_next_to_text(out),
                                         |c, s| c.logged_op_fail_next_set(s)),
 

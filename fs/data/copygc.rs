@@ -266,7 +266,7 @@ pub(crate) fn dev_wait_amount(ca: &Dev, mark: &impl MarkHeld) -> (i64, bool) {
 
     let bucket_size = u64::from(ca.mi.get().bucket_size);
     let (free_buckets, cap_buckets) = if let Some(z) = ca.zoned() {
-        let conv = u64::from(z.nr_conv_zones);
+        let conv = z.nr_conv_buckets();
         let conv_used = usage.buckets[DataType::sb]
             .saturating_add(usage.buckets[DataType::journal])
             .saturating_add(usage.buckets[DataType::btree]);

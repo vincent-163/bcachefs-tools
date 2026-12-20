@@ -201,6 +201,21 @@ pub fn plan(t: &TransAttempt<'_, '_>, k: BkeySC<'_>, opts: &IoOpts) -> Result<Pl
 
     d.ptrs_kill    = kill;
     d.ptrs_kill_ec = kill_ec;
+    // In single-write EC mode, an unsealed EC data extent temporarily has
+    // durability=1 (with a MEMBER_INVALID placeholder) until its open stripe
+    // seals. Avoid churning it in reconcile while the stripe is still filling,
+    // unless a real device pointer needs evacuation/recompression/move.
+    if ec_stripe_coming &&
+       fs.ec.single_write.load(core::sync::atomic::Ordering::Relaxed) &&
+       d.ptrs_kill_ec.not_any() &&
+       d.extra_replicas == 0 {
+        let kill_has_real_dev = kp.ptrs(fs).enumerate().any(|(i, p)| {
+            d.ptrs_kill[i] && u32::from(p.dev()) != MEMBER_INVALID
+        });
+        if !kill_has_real_dev {
+            return Ok(Plan::Nothing);
+        }
+    }
     if !d.ptrs_kill.not_any() || !d.ptrs_kill_ec.not_any() || d.extra_replicas != 0 {
         return Ok(Plan::Move(d));
     }

@@ -90,6 +90,7 @@ struct AppendTrack {
     sectors:        u32,
     key_start:      u16,
     key_end:        u16,
+    is_append:      bool,
 }
 
 enum ReplicaTrack {
@@ -201,17 +202,45 @@ impl<'a> InFlight<'a> {
 
             let mut bio_opf = opf;
             let mut submit_sector = ptr.offset();
+            let mut is_ec_zoned = false;
+            let mut ec_planned_rel = 0u32;
             let track = if let Some((bucket, unflushed)) = nocow {
                 ReplicaTrack::Nocow { bucket, unflushed }
             } else if !matches!(ty, DataType::btree | DataType::journal) && ca.is_swr_bucket(bucket) {
                 if let Some(ob) = fs.open_bucket(ptr.dev().into(), bucket) {
                     ob.zoned_io_submitted.store(true, Relaxed);
+                    is_ec_zoned = !ob.ec.load(Relaxed).is_null();
                 }
-                let use_append = key_range.is_some() && blkdev::max_zone_append_sectors(ca.bdev()) != 0;
+                if is_ec_zoned {
+                    // EC data blocks copy payload into stripe_buf at planned_offset.
+                    // Wait for our exact offset turn so REQ_OP_WRITE enters the
+                    // kernel's zone write plug FIFO in strict monotonic order,
+                    // keeping disk layout byte-identical to stripe_buf.
+                    ec_planned_rel = (ptr.offset() - ca.bucket_to_sector(bucket)) as u32;
+                    if let Some(z) = ca.zoned() {
+                        loop {
+                            let cur = fs.open_bucket(ptr.dev().into(), bucket)
+                                .map_or(u32::MAX, |ob| ob.zoned_ec_next_sector.load(core::sync::atomic::Ordering::Acquire));
+                            if cur >= ec_planned_rel {
+                                break;
+                            }
+                            let seen = z.open_zone_wait.snapshot();
+                            let cur2 = fs.open_bucket(ptr.dev().into(), bucket)
+                                .map_or(u32::MAX, |ob| ob.zoned_ec_next_sector.load(core::sync::atomic::Ordering::Acquire));
+                            if cur2 >= ec_planned_rel {
+                                break;
+                            }
+                            z.open_zone_wait.wait_async(seen, at).await;
+                        }
+                    }
+                }
+                // Non-EC zoned writes use parallel REQ_OP_ZONE_APPEND + offset remap.
+                // EC zoned data blocks use ordered REQ_OP_WRITE at exact planned_offset.
+                let use_append = !is_ec_zoned && key_range.is_some() && blkdev::max_zone_append_sectors(ca.bdev()) != 0;
                 let (ks, ke) = if use_append {
                     let op_mask = (1u32 << c::REQ_OP_BITS) - 1;
                     bio_opf = (opf & !op_mask) | c::req_op_REQ_OP_ZONE_APPEND;
-                    submit_sector = ca.bucket_to_sector(bucket);
+                    submit_sector = ca.zoned_zone_start_sector(bucket);
                     key_range.unwrap()
                 } else {
                     (0, 0)
@@ -221,6 +250,7 @@ impl<'a> InFlight<'a> {
                     sectors,
                     key_start: ks as u16,
                     key_end: ke as u16,
+                    is_append: use_append,
                 })
             } else {
                 ReplicaTrack::None
@@ -237,7 +267,17 @@ impl<'a> InFlight<'a> {
                     self.clone_of(&ca, src, range, bio_opf).expect("a replica's clone, waited for with none held")
                 }
             };
-            self.bios.push(Replica { io: n.submit_owned(ca.into(), submit_sector, waiter), dev: ptr.dev(), track });
+            let dev_idx = ptr.dev();
+            let submitted = n.submit_owned(ca.clone().into(), submit_sector, waiter);
+            if is_ec_zoned {
+                if let Some(ob) = fs.open_bucket(dev_idx.into(), bucket) {
+                    ob.zoned_ec_next_sector.store(ec_planned_rel + sectors, core::sync::atomic::Ordering::Release);
+                    if let Some(z) = ca.zoned() {
+                        z.open_zone_wait.wake();
+                    }
+                }
+            }
+            self.bios.push(Replica { io: submitted, dev: dev_idx, track });
         }
     }
 
@@ -277,19 +317,21 @@ impl<'a> InFlight<'a> {
                     })
                 };
                 if let Some((bucket, zone_start, zone_cap)) = geom {
-                    let valid_sector = actual_sector >= zone_start
-                        && actual_sector.checked_add(u64::from(track.sectors))
-                            .is_some_and(|end| end <= zone_start + zone_cap);
-                    if !valid_sector {
-                        fs.event_inc(events::zoned_wp_mismatch);
-                        let mut msg = fs.log().msg();
-                        crate::prt!(
-                            msg,
-                            "zoned: ZONE_APPEND returned out-of-bounds sector {} (len {}) for dev {} zone {} [{}..{})\n",
-                            actual_sector, track.sectors, r.dev, bucket, zone_start, zone_start + zone_cap);
-                        fs.emergency_read_only(&mut msg);
-                        errs.fail(r.dev, crate::c::BLK_STS_IOERR as u8);
-                        continue;
+                    if track.is_append {
+                        let valid_sector = actual_sector >= zone_start
+                            && actual_sector.checked_add(u64::from(track.sectors))
+                                .is_some_and(|end| end <= zone_start + zone_cap);
+                        if !valid_sector {
+                            fs.event_inc(events::zoned_wp_mismatch);
+                            let mut msg = fs.log().msg();
+                            crate::prt!(
+                                msg,
+                                "zoned: ZONE_APPEND returned out-of-bounds sector {} (len {}) for dev {} bucket {} [{}..{})\n",
+                                actual_sector, track.sectors, r.dev, bucket, zone_start, zone_start + zone_cap);
+                            fs.emergency_read_only(&mut msg);
+                            errs.fail(r.dev, crate::c::BLK_STS_IOERR as u8);
+                            continue;
+                        }
                     }
                     if let Some(ob) = fs.open_bucket(r.dev.into(), bucket) {
                         ob.zoned_sectors_written.fetch_add(track.sectors, Relaxed);

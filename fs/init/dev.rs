@@ -1436,6 +1436,24 @@ impl Fs {
         } else {
             m.uuid = __uuid_t { b: [0; 16] };
         }
+        m.set_zoned(false);
+        m.bucket_size_hi = 0u16.into();
+
+        // Once the last zoned device is removed, clear SbFeatures::zoned so
+        // standard upstream bcachefs can mount the remaining devices cleanly.
+        if sb.sb().features.has(crate::format::SbFeature::zoned) {
+            let nr_devs = u32::from(sb.sb().nr_devices);
+            let mut any_zoned = false;
+            for i in 0..nr_devs {
+                if crate::sb::members::member_exists(sb.sb(), i) && sb.fs_member_mut(i).zoned() {
+                    any_zoned = true;
+                    break;
+                }
+            }
+            if !any_zoned {
+                sb.sb_mut().features -= crate::format::SbFeatures::zoned;
+            }
+        }
 
         self.write_super(&mut sb);
         Ok(())
