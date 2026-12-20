@@ -33,7 +33,7 @@ use crate::errcode::BchError;
 use crate::format::{Backpointer, Btree, DataType, BKEY_PTRS_MAX};
 use crate::fs::{Dev, Fs, FsFlag};
 use crate::init::dev::DevsMask;
-use crate::init::zoned::{SUB_STATE_OPEN, SUB_STATE_RESETTING, SUB_STATE_ZONE_OPEN};
+use crate::init::zoned::{SUB_STATE_OPEN, SUB_STATE_RESETTING, SUB_STATE_ZONE_OPEN, SUB_WP_MASK};
 use crate::os::kernel::cond_resched;
 use crate::sb::members_format::MEMBERS_MAX;
 use crate::util::alloc::Vec;
@@ -514,16 +514,33 @@ fn zoned_defrag_pass(fs: &Fs, ctxt: &MovingCtxt<'_>, st: &EcRebalanceStats, max_
             continue;
         }
 
+        let manual_defrag = st.zoned_defrag_only.load(Relaxed);
         for zi in 0..swr_zones {
             let zone = conv_zones + zi as u64;
             if z.zone_unwritable(zone) {
                 continue;
             }
             let zst = z.zone_sub[zone as usize].load(core::sync::atomic::Ordering::Acquire);
-            if (zst & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) != 0 {
+            if (zst & (SUB_STATE_OPEN | SUB_STATE_RESETTING)) != 0 {
                 continue;
             }
             let live = live_counts[zi];
+            if (zst & SUB_STATE_ZONE_OPEN) != 0 {
+                let wp = zst & SUB_WP_MASK;
+                if wp == 0 {
+                    continue;
+                }
+                if live == 0 {
+                    if ca.zoned_sub_finish_idle_zone(zone) {
+                        any_reclaimable_empty = true;
+                    }
+                } else if manual_defrag && u64::from(live) * 100 <= u64::from(wp) * u64::from(max_live_pct) {
+                    if ca.zoned_sub_finish_idle_zone(zone) {
+                        let _ = candidates.push((live, dev_idx, zone));
+                    }
+                }
+                continue;
+            }
             if live == 0 {
                 if discard_counts[zi] != 0 {
                     any_reclaimable_empty = true;

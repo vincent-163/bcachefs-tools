@@ -14,17 +14,15 @@ use core::mem::ManuallyDrop;
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
+use core::sync::atomic::{AtomicPtr, Ordering::{Acquire, Release}};
 use crate::c;
 use crate::new_work;
 use crate::os::module::Quiesced;
 use crate::os::workqueue::{Queue, RawWork, Workqueue, WqFlags};
 use crate::util::alloc::{flags, init_at, kvfree_rcu, stateless, with_alloc_layout, Alloc,
     AllocError, AllocGfp, AllocTag, Flags, Global};
-use crate::util::futex::{futex_wait, futex_wake};
 use crate::util::rcu::{Detach, DropAnytime, DropAtomic, GraceDomain, FreeAnytime, HasRcuHead, HeadKind,
     NothingToDetach, RcuHead, RcuOwned, RcuWorkHead};
-use crate::util::sleep::Sleep;
 use crate::util::vstructs::SelfSized;
 use pin_init::{pin_init_from_closure, PinInit};
 
@@ -366,7 +364,6 @@ impl<T: ?Sized + RcuHeadAt<RcuHead> + RcuHeadAt<RcuWorkHead>> RcuFreeing for T {
 
     default unsafe fn free<A: Alloc, R: Reach<T>>(p: NonNull<T>, _: &A) {
         <T as Detach>::detach(unsafe { p.as_ref() });
-        PENDING.fetch_add(1, Relaxed);
         GraceDomain::RCU.call(unsafe { Freeing::<T, RcuWorkHead, A, R>::new(p) }, Freeing::queue);
     }
 
@@ -473,10 +470,6 @@ impl<T: ?Sized> NotDroppedAtFree<T> {
     const ERR: () = panic!("dropped once readers are past it - not DropAnytime: what frees it can't drop it first");
 }
 
-/// RcuDropWorkMembers whose drop is still to come - the word their last write
-/// goes to, so barrier() waits on it.
-static PENDING: AtomicU32 = AtomicU32::new(0);
-
 /// From module init to exit.
 static FREE_WQ: AtomicPtr<c::workqueue_struct> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -559,21 +552,19 @@ where
     R: Reach<T>,
 {
     unsafe { Freeing::<T, RcuWorkHead, A, R>::from_head(NonNull::new_unchecked(work.cast())) }.drop_free();
-
-    if PENDING.fetch_sub(1, Release) == 1 {
-        futex_wake(core::ptr::from_ref(&PENDING), usize::MAX);
-    }
 }
 
 /// Before what pending frees' drops need goes, and at module exit.
+///
+/// Uses a workqueue color barrier (`flush_workqueue`) instead of waiting for a
+/// global counter to reach zero, so unmounting one filesystem cannot livelock
+/// while another mounted filesystem concurrently queues RCU frees.
 pub fn barrier() {
     GraceDomain::RCU.barrier();
 
-    loop {
-        let n = PENDING.load(Acquire);
-        if n == 0 {
-            return;
-        }
-        let Ok(()) = futex_wait(&PENDING, n, Sleep::UNINTERRUPTIBLE);
+    let wq = FREE_WQ.load(Acquire);
+    if !wq.is_null() {
+        // SAFETY: FREE_WQ is valid from free_init() until free_exit() (module exit).
+        unsafe { Queue::from_raw(wq) }.flush();
     }
 }

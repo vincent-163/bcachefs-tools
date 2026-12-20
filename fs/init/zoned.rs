@@ -691,6 +691,51 @@ impl Dev {
         }
     }
 
+    /// Finish a specific idle hardware-open physical @zone (`ZONE_OPEN && !SUB_OPEN && !RESETTING`).
+    /// Used by zoned defrag to close empty or sparse idle open zones before resetting/evacuating them.
+    pub fn zoned_sub_finish_idle_zone(&self, zone: u64) -> bool {
+        let fs = self.fs();
+        if fs.opts().nochanges.get() {
+            return false;
+        }
+        let Some(z) = self.zoned() else { return false };
+        if z.sub_buckets_per_zone <= 1 {
+            return false;
+        }
+        let Some(cell) = z.zone_sub.get(zone as usize) else { return false };
+        let cur = cell.load(Acquire);
+        if (cur & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) != SUB_STATE_ZONE_OPEN {
+            return false;
+        }
+        let Some(ca_io) = fs.dev_get_ioref::<DevWriteRefKind>(self.dev_idx.into()) else {
+            return false;
+        };
+        if cell.compare_exchange(cur, cur | SUB_STATE_OPEN, AcqRel, Acquire).is_err() {
+            return false;
+        }
+        let sector = z.zone_start_sector(zone);
+        let ok = match blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Finish, sector, z.zone_sectors) {
+            Ok(()) => {
+                fs.event_inc_trace(events::zoned_zone_finish, |out| {
+                    prt!(out, "dev {self} zone {zone} sector {sector} (defrag finish)");
+                });
+                true
+            }
+            Err(e) => {
+                self.zoned_quarantine_zone(zone);
+                fs.event_inc_trace(events::zoned_io_error, |out| {
+                    prt!(out, "dev {self} zone {zone} defrag finish failed: {e}");
+                });
+                false
+            }
+        };
+        let prev = cell.swap(z.sub_buckets_per_zone, AcqRel);
+        if (prev & SUB_STATE_ZONE_OPEN) != 0 {
+            self.zoned_open_zone_put();
+        }
+        ok
+    }
+
     /// Finish one idle hardware-open physical zone (`ZONE_OPEN && !SUB_OPEN`)
     /// to free a hardware `open_zones` slot when hitting `effective_max_open`.
     pub fn zoned_sub_reclaim_idle_open_zone(&self) -> bool {

@@ -152,6 +152,11 @@ impl Queue {
         unsafe { queues::drain_workqueue(self.as_ptr()) }
     }
 
+    /// Everything currently queued run.
+    pub fn flush(&self) {
+        self.drain()
+    }
+
     pub fn as_ptr(&self) -> *mut workqueue_struct {
         self.0.as_ptr()
     }

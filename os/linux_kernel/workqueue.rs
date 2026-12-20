@@ -170,6 +170,12 @@ impl Queue {
         unsafe { c::drain_workqueue(self.as_ptr()) }
     }
 
+    /// Everything currently queued run, without starving on concurrent new
+    /// queueing: flush_workqueue().
+    pub fn flush(&self) {
+        unsafe { c::bch2_flush_workqueue(self.as_ptr()) }
+    }
+
     pub fn as_ptr(&self) -> *mut c::workqueue_struct {
         self.0.as_ptr()
     }

@@ -545,6 +545,12 @@ bool bch2_rt_or_dl_task_current(void)
 }
 #endif
 
+/* For os/linux_kernel/workqueue.rs: flush_workqueue() is a macro/inline */
+void bch2_flush_workqueue(struct workqueue_struct *wq)
+{
+	flush_workqueue(wq);
+}
+
 /* For os/linux_kernel/workqueue.rs: set_worker_desc() takes a format */
 void bch2_set_worker_desc(const char *desc)
 {
