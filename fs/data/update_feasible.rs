@@ -20,7 +20,7 @@ use crate::alloc::{disk_groups::Target, foreground::{AllocWait, Watermark}};
 use crate::btree::{bkey::{BkeySC, BkeyV}, iter::TransAttempt};
 use sum_refinements::Form;
 use crate::data::update::{DataUpdateOpts, DataUpdateType};
-use crate::init::dev::DevsList;
+use crate::init::dev::{DevsList, DevsMask};
 use crate::opts::IoOpts;
 use crate::sb::members_format::MEMBER_INVALID;
 use crate::errcode::{Errcode, BchError};
@@ -180,6 +180,57 @@ impl Fs {
         if worth_it { Ok(()) } else { no_room(self, coming) }
     }
 
+    fn ec_write_feasible(&self, opts: &IoOpts, data_opts: &DataUpdateOpts,
+                         mut trace: Option<&mut Printbuf>) -> Result<(), BchError> {
+        let redundancy = u32::from(opts.data_replicas).saturating_sub(1);
+        if redundancy == 0 {
+            return self.throw(Errcode::ec_alloc_failed_no_redundancy);
+        }
+
+        let disk_label = match Target::from(data_opts.target) {
+            Target::Group(g) if g > u8::MAX.into() => {
+                return self.throw(Errcode::ec_alloc_failed_disk_label_too_big);
+            }
+            Target::Group(g) => g + 1,
+            _                => 0,
+        };
+
+        let (ec_devs, _) = self.disk_label_ec_devs(disk_label, 0);
+        let need = redundancy + 2;
+        if !self.ec_devs_sufficient(&ec_devs, disk_label, redundancy, trace.as_deref_mut()) {
+            return self.throw(Errcode::ec_alloc_failed_insufficient_devs);
+        }
+
+        let watermark = data_opts.write_watermark();
+        let mark = self.mark_lock().read();
+        let rcu = read_lock();
+        let mut ready = DevsMask::default();
+        let mut coming_devs = DevsMask::default();
+        let mut coming = Coming::Nothing;
+
+        for i in ec_devs.iter_ones() {
+            let Some(ca) = self.dev_rcu(i as u32, &rcu) else { continue };
+            let usage = ca.usage_read_fast();
+            if ca.free_buckets_at(&usage, watermark) != 0 || ca.should_invalidate_buckets(&usage) != 0 {
+                ready.set(i, true);
+            } else if ca.space_coming(&usage, &mark) {
+                coming_devs.set(i, true);
+                let c = if ca.discards_wanted(&usage) { Coming::Discards } else { Coming::Space };
+                coming = coming.max(c);
+            }
+        }
+        drop(rcu);
+        drop(mark);
+
+        if self.target_nr_domains(&ready) >= need {
+            return Ok(());
+        }
+        if self.target_nr_domains(&(ready | coming_devs)) >= need {
+            return no_room(self, coming);
+        }
+        self.throw(Errcode::ec_alloc_failed_stripe_alloc)
+    }
+
     pub fn data_update_write_feasible(&self, opts: &IoOpts, data_opts: &DataUpdateOpts,
                                       devs_have: &DevsList, k: BkeySC<'_>,
                                       mut trace: Option<&mut Printbuf>) -> Result<(), BchError> {
@@ -205,8 +256,15 @@ impl Fs {
             }
         }
 
-        let a = self.durability_available(data_opts, data_type, target, devs_have, trace);
-        if a.durability != 0 { Ok(()) } else { no_room(self, a.coming) }
+        let a = self.durability_available(data_opts, data_type, target, devs_have, trace.as_deref_mut());
+        if a.durability == 0 {
+            return no_room(self, a.coming);
+        }
+
+        if data_type == DataType::user && data_opts.write_flags.contains(w::must_ec) {
+            self.ec_write_feasible(opts, data_opts, trace)?;
+        }
+        Ok(())
     }
 }
 

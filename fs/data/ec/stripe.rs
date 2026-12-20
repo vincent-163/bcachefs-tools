@@ -173,7 +173,7 @@ impl Stripe<Validated> {
         Some(cast_plain_slice_mut(&mut self.ptrs[at]).expect("a stripe's block counts, aligned"))
     }
 
-    fn data_blocks_empty(&self) -> Option<u32> {
+    pub(crate) fn data_blocks_empty(&self) -> Option<u32> {
         let counts = self.blockcounts()?;
         Some(counts.iter().take(self.nr_data() as usize).filter(|n| n.get() == 0).count() as u32)
     }

@@ -282,8 +282,7 @@ pub(crate) fn new_stripe_alloc_buckets(t: &TransAttempt<'_, '_>, req: &mut Alloc
     // as C's: the errors themselves, not their classes
     let blocked = BchError::from(Errcode::bucket_alloc_blocked);
     let full = ret.err()
-        .filter(|&e| may_shrink && (e == blocked || e == BchError::from(Errcode::freelist_empty)))
-        .filter(|_| will_not_allocate(fs, req));
+        .filter(|&e| may_shrink && (e == blocked || e == BchError::from(Errcode::freelist_empty)));
     if let Some(err) = full {
         let moving = s.blocks.iter().filter(|b| b.moving()).count();
         // The new buckets: all the parity - it's allocated first, so a stripe
@@ -294,10 +293,12 @@ pub(crate) fn new_stripe_alloc_buckets(t: &TransAttempt<'_, '_>, req: &mut Alloc
         let need = moving + nr_parity + usize::from(moving == 0) + usize::from(s.old_block_map().is_empty());
 
         if s.blocks.iter().filter_map(Slot::bucket).count() >= need {
+            // Enough blocks for a valid EC stripe: shrink immediately rather than
+            // aborting on a remaining full disk that reports space_coming.
             shrink_to_gotten(s, nr_blocks, nr_parity);
             ret = Ok(());
             shrunk = true;
-        } else {
+        } else if will_not_allocate(fs, req) {
             if err == blocked {
                 fs.alloc_waiters_unpark();
             }
@@ -423,7 +424,7 @@ pub(crate) fn stripe_idx_alloc(t: &TransAttempt<'_, '_>, s: &mut Internal) -> Re
 fn alloc_or_reuse_buckets(t: &TransAttempt<'_, '_>, req: &mut AllocRequest, dev_stripe: &EcDevStripeState,
                           s: &mut InternalGuard<'_>) -> Result<(), BchError> {
     if s.reuse.is_none() && should_reuse_stripe(t.fs(), s) {
-        try_stripe_reuse(t, s)?;
+        try_stripe_reuse(t, s, true)?;
     }
 
     let saved = (req.watermark, req.flags);
@@ -438,7 +439,7 @@ fn alloc_or_reuse_buckets(t: &TransAttempt<'_, '_>, req: &mut AllocRequest, dev_
     }
 
     if s.reuse.is_none() {
-        try_stripe_reuse(t, s)?;
+        try_stripe_reuse(t, s, true)?;
     }
     new_stripe_alloc_buckets(t, req, dev_stripe, s, true)
 }

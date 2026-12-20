@@ -58,6 +58,13 @@ impl Dev {
         (free.wrapping_sub(open.into()).wrapping_sub(self.buckets_reserved(watermark)) as i64).max(0) as u64
     }
 
+    /// Free buckets at @watermark plus cached buckets that can be invalidated
+    /// on demand, for proportional device selection across heterogeneous disks.
+    pub fn effective_free_buckets(&self, usage: &DevUsage, watermark: Watermark) -> u64 {
+        self.free_buckets_at(usage, watermark)
+            .saturating_add(usage.buckets[DataType::cached])
+    }
+
     /// With none free in @usage at a watermark, whether more buckets are on
     /// their way here: copygc will run - woken - or there are buckets waiting
     /// on discard it's short enough to want, discards_wanted().
