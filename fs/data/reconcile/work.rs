@@ -90,7 +90,7 @@ use crate::util::alloc::Vec;
 use crate::util::rcu::read_lock;
 use crate::util::backtrace::prt_thread_backtrace;
 use crate::data_structures::cuckoo::Cuckoo;
-use crate::os::kernel::{cond_resched, ktime_get_ns, WRITE};
+use crate::os::kernel::{ktime_get_ns, HZ, WRITE};
 use crate::os::kthread::{self, Daemon};
 use crate::os::power_supply::{self, PowerNotifier};
 use crate::util::backref::BackRef;
@@ -1012,7 +1012,12 @@ fn hipri_work_pending(fs: &Fs) -> bool {
 /// none - or a kick. reconcile_wait().
 fn wait(fs: &Fs, me: &Daemon, kick: u32) {
     if hipri_work_pending(fs) {
-        cond_resched();
+        // A pass completed with no progress while high-priority work remains
+        // (e.g., unsealed single-write EC stripes waiting to seal, or
+        // transient move skips). Back off briefly instead of busy-looping
+        // write_buffer_flush_sync() back to back; wake immediately on kick or
+        // thread stop.
+        me.sleep_timeout(kick, HZ);
         return;
     }
 

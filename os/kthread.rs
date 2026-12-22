@@ -198,6 +198,21 @@ impl Daemon {
         self.sleep_until_on(&self.kicks, cond);
     }
 
+    /// Sleep till kicked since @seen, told to stop, or @timeout jiffies elapse.
+    #[inline(never)]
+    pub fn sleep_timeout(&self, seen: u32, timeout: usize) {
+        if self.kicked_since(seen) || self.should_stop() {
+            return;
+        }
+
+        let mut select = pin!(None);
+        let (mut wait, [kicked, stopped]) = Select::new(select.as_mut(), waiter::Sync::current());
+        let (mut kick, mut stop) = (pin!(None), pin!(None));
+        self.on_kick(kick.as_mut(), seen, kicked);
+        self.on_stop(stop.as_mut(), stopped);
+        let _ = wait.try_wait_sync(Sleep::IDLE.freezable().timeout(timeout));
+    }
+
     /// sleep_until(), on another's EventCount: @cond checked after every wake
     /// of @ev.
     pub fn sleep_until_on(&self, ev: &EventCount, mut cond: impl FnMut() -> bool) {

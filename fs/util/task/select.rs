@@ -33,7 +33,7 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll};
-use crate::util::sleep::Sleep;
+use crate::util::sleep::{Sleep, SleepEnd};
 use crate::util::task::{park_on, waiter, Done, DynDone, Resumable, Resume, ResumeAt, Resumed, WaitSync, Waiter};
 
 pub struct Select<W: Waiter, const N: usize> {
@@ -93,18 +93,27 @@ impl<W: Waiter, const N: usize> SelectWait<'_, W, N> {
     }
 }
 
+impl<const N: usize> SelectWait<'_, waiter::Sync, N> {
+    /// wait_sync(), allowing a fallible Sleep (e.g., with timeout or signal).
+    pub fn try_wait_sync<E: SleepEnd>(&mut self, how: Sleep<E>) -> Result<u32, E> {
+        let start = crate::os::kernel::jiffies() as usize;
+        loop {
+            if let Some(done) = self.poll_next() {
+                return Ok(done);
+            }
+            self.s.done.sleep_until_done(how.since(start))?;
+        }
+    }
+}
+
 /// The inputs done since the last wait, by bit: one at least, sleeping as
 /// @how says until there is.
 impl<const N: usize> WaitSync for &mut SelectWait<'_, waiter::Sync, N> {
     type Output = u32;
 
     fn wait_sync(self, how: Sleep) -> u32 {
-        loop {
-            if let Some(done) = self.poll_next() {
-                return done;
-            }
-            let Ok(()) = self.s.done.sleep_until_done(how);
-        }
+        let Ok(done) = self.try_wait_sync(how);
+        done
     }
 }
 
