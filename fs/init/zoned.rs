@@ -1312,6 +1312,7 @@ pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
         return Err(BchError::from(Errno::EIO));
     }
 
+    fs.zoned_clamp_writepoints();
     Ok(())
 }
 

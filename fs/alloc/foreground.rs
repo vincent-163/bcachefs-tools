@@ -835,6 +835,11 @@ impl Fs {
                             .find(|(_, ob)| ob.id().dev() == dev && ca.is_swr_bucket(ob.id().bucket()))
                             .map(|(i, _)| i);
                         let evicted = evict_idx.map(|i| self.open_buckets_partial_take(&mut g, i));
+                        if self.flags.get(crate::fs::FsFlag::going_ro) {
+                            drop(g);
+                            drop(evicted);
+                            return Err(self.err(Errcode::erofs_no_writes));
+                        }
                         let blocked = req.block_on(self, Blocked::OpenBuckets);
                         drop(g);
                         drop(evicted);
@@ -856,6 +861,11 @@ impl Fs {
                         .find(|(_, ob)| ob.id().dev() == dev && ca.is_swr_bucket(ob.id().bucket()))
                         .map(|(i, _)| i);
                     let evicted = evict_idx.map(|i| self.open_buckets_partial_take(&mut g, i));
+                    if self.flags.get(crate::fs::FsFlag::going_ro) {
+                        drop(g);
+                        drop(evicted);
+                        return Err(self.err(Errcode::erofs_no_writes));
+                    }
                     let blocked = req.block_on(self, Blocked::OpenBuckets);
                     drop(g);
                     drop(evicted);

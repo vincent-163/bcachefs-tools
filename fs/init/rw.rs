@@ -165,6 +165,10 @@ impl StateLockWrite<'_> {
          * out) see it while bch2_reconcile_stop() is blocked waiting on them.
          */
         fs.flags.set(Flag::going_ro, true);
+        // Wake any workers sleeping in wait_on_allocator (e.g. zoned open-zone
+        // limit) so they observe going_ro and exit before reconcile_stop() blocks.
+        fs.allocator.open_buckets_events.wake();
+        fs.alloc_waiters_unpark();
 
         /*
          * Stop background kthreads that issue writes (reconcile, etc.)

@@ -236,10 +236,58 @@ impl Fs {
         cap
     }
 
+    /// Clamp active hashed write points down to `zoned_max_writepoints()`
+    /// (called after zoned devices are brought online / reconciled so the
+    /// default 32-entry pool never oversubscribes low `max_open_zones` devices).
+    pub(crate) fn zoned_clamp_writepoints(&self) {
+        let Some(cap) = self.zoned_max_writepoints() else { return };
+        let a = &self.allocator;
+        loop {
+            let wp = {
+                let mut g = a.write_points_hash_lock.lock();
+                let nr = a.write_points_hash_lock.write_points_nr.get();
+                if nr <= cap || nr <= 1 {
+                    return;
+                }
+                g.published().write_points_nr.set(nr - 1);
+                let i = WritePointIdx::new(nr as usize - 1);
+                a.wp_hash_del(&mut g, i);
+                &a.write_points[i.get()]
+            };
+            let mut g = wp.alloc.lock.lock();
+            let evicted: OpenBuckets = g.ptrs.drain(..).collect();
+            g.sectors_free = 0;
+            drop(g);
+            evicted.into_iter().for_each(|i| self.open_bucket_free_unused(i.into_ob(self)));
+        }
+    }
+
     /// Evict an idle SWR open bucket from another WritePoint when a zoned
-    /// device hits its hardware max_open_zones limit. Uses try_lock() to
-    /// avoid any lock-ordering inversion with callers holding a WritePoint.
+    /// device hits its hardware max_open_zones limit, and for logical
+    /// sub-bucket zoned devices also finish any idle open physical zone so the
+    /// hardware `open_zones` count actually drops. Uses try_lock() to avoid
+    /// any lock-ordering inversion with callers holding a WritePoint.
     pub(crate) fn zoned_reclaim_open_zone(&self, skip_wp: Option<&WritePoint>) -> bool {
+        let reclaim_idle_sub_zone = || -> bool {
+            for dev_idx in 0..self.nr_devices() {
+                let ca_opt = {
+                    let rcu = read_lock();
+                    self.dev_rcu(dev_idx, &rcu)
+                        .and_then(|ca| {
+                            (ca.zoned_sub_per_zone() > 1)
+                                .then(|| self.dev_get_ioref::<crate::sb::members::DevWriteRefKind>(dev_idx))
+                        })
+                        .flatten()
+                };
+                if let Some(ca_io) = ca_opt {
+                    if ca_io.zoned_sub_reclaim_idle_open_zone() {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
         let try_evict_wp = |wp: &WritePoint| -> bool {
             if skip_wp.is_some_and(|s| core::ptr::eq(s, wp)) {
                 return false;
@@ -257,8 +305,15 @@ impl Fs {
             g.sectors_free = 0;
             drop(g);
             evicted.into_iter().for_each(|i| i.put(self));
+            // In sub-bucket mode, closing a partial/full sub-bucket leaves the
+            // physical zone open (SUB_STATE_ZONE_OPEN) until explicitly finished.
+            let _ = reclaim_idle_sub_zone();
             true
         };
+
+        if reclaim_idle_sub_zone() {
+            return true;
+        }
 
         let a = &self.allocator;
         if try_evict_wp(&a.reconcile_write_point) || try_evict_wp(&self.copygc.write_point) {
@@ -287,7 +342,7 @@ impl Fs {
                 return true;
             }
         }
-        false
+        reclaim_idle_sub_zone()
     }
 
     /// One more write point in use - its last specifier, which nothing may

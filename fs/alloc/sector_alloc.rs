@@ -286,7 +286,13 @@ impl<'f> TransAttempt<'_, 'f> {
                     let open_blocked = e.matches(Errcode::open_bucket_alloc_blocked) ||
                         e.matches(Errcode::open_buckets_empty);
                     if open_blocked {
-                        fs.zoned_reclaim_open_zone(req.wp);
+                        let shrunk = fs.try_decrease_writepoints(self, write_points_nr);
+                        let reclaimed = fs.zoned_reclaim_open_zone(req.wp);
+                        if shrunk || reclaimed {
+                            fs.allocator.open_buckets_events.wake();
+                            fs.alloc_waiters_unpark();
+                            continue;
+                        }
                     }
 
                     let blocked = e.matches(Errcode::bucket_alloc_blocked);
