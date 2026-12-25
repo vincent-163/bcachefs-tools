@@ -955,8 +955,11 @@ pub fn remap_range(
         let mut inode_u = inode::peek_warn(t, &mut inode_iter, dst_inum, BtreeIterFlags::INTENT,
                                            Some(c"remap_range"))?;
 
-        if inode_u.bi_size < new_i_size {
-            inode_u.bi_size = new_i_size;
+        if inode_u.bi_size < new_i_size || dst_done != 0 {
+            if inode_u.bi_size < new_i_size {
+                inode_u.bi_size = new_i_size;
+            }
+            inode_u.bi_version = inode_u.bi_version.wrapping_add(1);
             inode::write(t, &mut inode_iter, &mut inode_u)?;
             t.commit(None, CommitFlags::NO_ENOSPC)?;
         }

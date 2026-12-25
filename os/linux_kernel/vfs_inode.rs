@@ -154,6 +154,11 @@ impl<S, St> VfsInode<S, St> {
         unsafe { (*self.as_ptr()).i_ino as u64 }
     }
 
+    /// Write lifetime hint (`enum rw_hint`, set via `fcntl(F_SET_RW_HINT)`).
+    pub fn write_hint(&self) -> u32 {
+        unsafe { read_volatile(&raw const (*self.as_ptr()).i_write_hint) as u32 }
+    }
+
     pub fn flag(&self, flag: u32) -> bool {
         let flags = unsafe { read_volatile(&raw const (*self.as_ptr()).i_flags) };
         flags & flag != 0

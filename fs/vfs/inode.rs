@@ -39,7 +39,7 @@ use crate::data_structures::sort::insertion_sort_by_key;
 use crate::data_structures::{array_vec::ArrayVec, enum_set::EnumSet, fast_list::{Listed, Slot}};
 use core::ffi::CStr;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::btree::bkey::pos;
 use crate::btree::iter::{BtreeIter, BtreeIterFlags, BtreeTrans, CommitFlags, TransAttempt};
@@ -111,6 +111,12 @@ pub struct InodeInfo<St = Live> {
     #[init(new_lock!((), "InodeInfo::ei_update_lock"))]
     pub ei_update_lock: Locked<Mutex>,
     pub ei_last_dirtied: Volatile<usize>,
+    /// Monotonic in-memory mirror of `InodeV3.bi_version` (change cookie),
+    /// bumped immediately on buffered/direct writes and folded into `bi_version`
+    /// on btree inode writes so `getattr` / `GET_CHANGE_COOKIE` stay monotonic
+    /// even before writeback flushes.
+    #[init(AtomicU64::new(0))]
+    pub ei_version: AtomicU64,
     #[pin]
     #[init(TwoStateLock::new())]
     pub ei_pagecache_lock: TwoStateLock,
@@ -399,6 +405,56 @@ impl<St> InodeInfo<St> {
         }
 
         self.ei_inode.set(bi);
+        self.ei_version.fetch_max(bi.bi_version, Ordering::Relaxed);
+    }
+
+    /// Increment the in-memory change cookie (`bi_version`) monotonically.
+    pub fn bump_version(&self) -> u64 {
+        self.ei_version.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    /// Current monotonic change cookie (`InodeV3.bi_version`).
+    pub fn change_cookie(&self) -> u64 {
+        self.ei_version.load(Ordering::Relaxed).max(self.ei_inode.bi_version.get())
+    }
+
+    /// Select a WritePointSpecifier for data writes to this inode.
+    /// When a lifetime hint (`RWH_WRITE_LIFE_SHORT..EXTREME`) is set on the VFS
+    /// inode via `fcntl(F_SET_RW_HINT)`, route writes to a lifetime-specific
+    /// write point (still bounded by `zoned_clamp_writepoints()`) so short-lived
+    /// and archival data land in separate buckets / 256 MiB SWR zones.
+    pub(crate) fn write_point(&self, fallback: usize) -> crate::alloc::write_point::WritePointSpecifier {
+        use crate::alloc::write_point::WritePointSpecifier;
+        let hint = self.vfs().write_hint();
+        if hint >= c::rw_hint_WRITE_LIFE_SHORT as u32 && hint < c::rw_hint_WRITE_LIFE_HINT_NR as u32 {
+            const WRITE_HINT_WP_TAG: usize = 0x5748_0000;
+            WritePointSpecifier::hashed(WRITE_HINT_WP_TAG | ((hint as usize) << 4))
+        } else {
+            WritePointSpecifier::hashed(fallback)
+        }
+    }
+
+    /// Effective foreground allocation target for writes to this inode.
+    /// When `background_min_size > 0` and the file is smaller than the threshold,
+    /// prefer a fast tier (`foreground_target` / `promote_target` / `metadata_target`
+    /// distinct from `background_target`) so small files stay off cold tiers.
+    pub(crate) fn effective_foreground_target(&self, opts: &IoOpts) -> crate::alloc::disk_groups_format::TargetEncoded {
+        use crate::alloc::disk_groups_format::TargetEncoded;
+        let fs = self.fs();
+        let min_size = fs.opts.background_min_size.get();
+        if min_size > 0 && self.vfs().size() < min_size && opts.background_target != TargetEncoded::NONE {
+            if opts.foreground_target != TargetEncoded::NONE && opts.foreground_target != opts.background_target {
+                return opts.foreground_target;
+            }
+            if opts.promote_target != TargetEncoded::NONE && opts.promote_target != opts.background_target {
+                return opts.promote_target;
+            }
+            let meta = fs.opts.metadata_target.get();
+            if meta != TargetEncoded::NONE && meta != opts.background_target {
+                return meta;
+            }
+        }
+        opts.foreground_target
     }
 }
 
@@ -409,6 +465,7 @@ impl InodeInfo {
         bi.bi_atime = fs.timespec_to_time(v.atime()) as u64;
         bi.bi_mtime = fs.timespec_to_time(v.mtime()) as u64;
         bi.bi_ctime = fs.timespec_to_time(v.ctime()) as u64;
+        bi.bi_version = bi.bi_version.max(self.ei_version.load(Ordering::Relaxed));
     }
 
     /// fold_times(), written in @t: for a write of this inode later in @t,
@@ -632,6 +689,7 @@ impl<'i> UpdateLock<'i> {
 
         self.write_inode(fields, |_, bi| {
             bi.bi_size = new_size;
+            bi.bi_version = bi.bi_version.wrapping_add(1);
             if fields & ATTR_ATIME != 0 {
                 bi.bi_atime = now;
             }

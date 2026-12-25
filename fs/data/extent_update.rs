@@ -299,7 +299,7 @@ impl<'t> TransAttempt<'_, 't> {
             k_mut = inode::to_v3(self, k_mut.as_ref())?;
         }
 
-        let mut inode_update_flags = UpdateTriggerFlags::NOJOURNAL;
+        let inode_update_flags = UpdateTriggerFlags::empty();
         {
             let mut ks = BkeyS::from(&mut k_mut);
             let AnyValTyped::inode_v3(mut inode) = ks.as_s().typed() else {
@@ -319,20 +319,14 @@ impl<'t> TransAttempt<'_, 't> {
                 inode_opts::get_inode_key(fs, k)
             };
 
-            /*
-             * Crazy performance optimization:
-             * Every extent update needs to also update the inode: the inode trigger
-             * will set bi->journal_seq to the journal sequence number of this
-             * transaction - for fsync.
-             *
-             * But if that's the only reason we're updating the inode (we're not
-             * updating bi_size or bi_sectors), then we don't need the inode update
-             * to be journalled - if we crash, the bi_journal_seq update will be
-             * lost, but that's fine.
-             */
-            if new_i_size > inode.v().bi_size.get() {
+            let old_size = inode.v().bi_size.get();
+            let mut crossed_bg_min = false;
+            if new_i_size > old_size {
                 inode.v_mut().bi_size = new_i_size.into();
-                inode_update_flags = UpdateTriggerFlags::empty();
+                let min_size = fs.opts.background_min_size.get();
+                if min_size > 0 && old_size < min_size && new_i_size >= min_size {
+                    crossed_bg_min = true;
+                }
             }
 
             if i_sectors_delta != 0 {
@@ -342,19 +336,22 @@ impl<'t> TransAttempt<'_, 't> {
                 }
 
                 inode.v_mut().bi_sectors = ((bi_sectors + i_sectors_delta) as u64).into();
-                inode_update_flags = UpdateTriggerFlags::empty();
+            }
+
+            inode.v_mut().bi_version = inode.v().bi_version.get().wrapping_add(1).into();
+
+            if crossed_bg_min {
+                let _ = self.request_scan(crate::data::reconcile::work::ReconcileScan::Pending);
             }
         }
 
         /*
          * extents, dirents and xattrs updates require that an inode update also
          * happens - to ensure that if a key exists in one of those btrees with
-         * a given snapshot ID an inode is also present - so we may have to skip
-         * the nojournal optimization:
+         * a given snapshot ID an inode is also present:
          */
         if k_mut.k().p.snapshot != iter.snapshot() {
             k_mut.k_mut().p.snapshot = iter.snapshot();
-            inode_update_flags = UpdateTriggerFlags::empty();
         }
 
         self.update(&iter, k_mut, UpdateTriggerFlags::INTERNAL_SNAPSHOT_NODE | inode_update_flags)

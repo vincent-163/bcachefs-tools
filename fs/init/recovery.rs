@@ -867,10 +867,10 @@ fn recovery(fs: &Fs) -> Result<(), BchError> {
     }
 
     /*
-     * Skip past versions that might have possibly been used (as nonces),
-     * but hadn't had their pointers written:
+     * Skip past versions that might have possibly been used (as nonces or
+     * extent version stamps), but hadn't had their pointers written:
      */
-    if fs.sb.encryption_type.get() != 0 && !fs.sb.clean.get() {
+    if !fs.sb.clean.get() {
         fs.key_version.fetch_add(1 << 16, Relaxed);
     }
 

@@ -494,13 +494,11 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
 
             assert!(src_len != 0 && dst_len != 0, "writing an extent of no data");
 
-            if op.bits.csum_type().is_encryption() {
-                if version == Bversion::default() {
-                    version.lo = (fs.key_version.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1) as u64;
-                } else {
-                    crc.nonce = st.nonce;
-                    st.nonce += (src_len >> 9) as u16;
-                }
+            if version == Bversion::default() {
+                version.lo = (fs.key_version.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1) as u64;
+            } else if op.bits.csum_type().is_encryption() {
+                crc.nonce = st.nonce;
+                st.nonce += (src_len >> 9) as u16;
             }
 
             if op.has(w::data_encoded) &&

@@ -94,6 +94,7 @@ impl FileattrSet {
 
         bi.set_flags((bi.flags() - self.mask) | self.flags);
         bi.bi_ctime = fs.timespec_to_time(inode.vfs().current_time()) as u64;
+        bi.bi_version = bi.bi_version.wrapping_add(1);
         Ok(())
     }
 }
@@ -135,6 +136,13 @@ impl InodeAttrs for InodeInfo {
         if request_mask & c::STATX_BTIME != 0 {
             stat.result_mask |= c::STATX_BTIME;
             stat.btime = fs.time_to_timespec(self.ei_inode.bi_otime.get() as i64);
+        }
+
+        if request_mask & c::STATX_CHANGE_COOKIE != 0 {
+            stat.result_mask |= c::STATX_CHANGE_COOKIE;
+            stat.change_cookie = self.change_cookie();
+            stat.attributes |= c::STATX_ATTR_CHANGE_MONOTONIC as u64;
+            stat.attributes_mask |= c::STATX_ATTR_CHANGE_MONOTONIC as u64;
         }
 
         let flags = self.ei_inode.bi_flags.get().flags();
@@ -260,6 +268,11 @@ impl InodeInfo {
 
         if let Some(mode) = attr.mode() {
             bi.bi_mode = mode;
+        }
+
+        if chown.uid.is_some() || chown.gid.is_some() || attr.size().is_some() ||
+           attr.mode().is_some() || attr.mtime().is_some() || attr.ctime().is_some() {
+            bi.bi_version = bi.bi_version.wrapping_add(1);
         }
     }
 

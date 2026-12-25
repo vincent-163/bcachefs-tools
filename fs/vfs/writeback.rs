@@ -152,7 +152,7 @@ fn writepage_io_done(io: &mut Io, written: Written) {
 async fn writepage_task<'h>(io: &'h mut Io, write_ref: WriteRef) {
     let inode = io.mapping.inode();
     let op = &mut WriteArgs::new(&write_ref, io.opts);
-    op.target      = io.opts.foreground_target;
+    op.target      = inode.effective_foreground_target(&io.opts);
     op.bits.set_nr_replicas(io.nr_replicas as u8);
     op.write_point = io.write_point;
     op.subvol      = inode.inum().subvol;
@@ -204,7 +204,7 @@ fn writepage_io_alloc(wbc: &Wbc, w: &mut WritepageState, mapping: Mapping,
         mapping,
         opts:        *opts,
         nr_replicas,
-        write_point: WritePointSpecifier::hashed(inode.ei_last_dirtied.get() as usize),
+        write_point: inode.write_point(inode.ei_last_dirtied.get() as usize),
         res,
         new_i_size:  u64::MAX,
         i_sectors_delta: 0,

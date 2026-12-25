@@ -203,6 +203,46 @@ impl File {
         unsafe { &*f.cast::<File>() }
     }
 
+    /// Look up an open file descriptor in the current task's fd table: fget().
+    #[cfg(kernel)]
+    pub fn fget(fd: u32) -> Result<ARef<File>, Errno> {
+        let ptr = NonNull::new(unsafe { c::fget(fd) }).ok_or(Errno::EBADF)?;
+        // SAFETY: fget() returned a new reference owned by this ARef.
+        Ok(unsafe { ARef::from_raw(ptr.cast::<File>()) })
+    }
+
+    /// Whether @self and @other were opened on the exact same vfsmount.
+    #[cfg(kernel)]
+    pub fn same_mount(&self, other: &File) -> bool {
+        self.mnt() == other.mnt()
+    }
+
+    /// Its inode, if this file belongs to superblock @sb.
+    #[cfg(kernel)]
+    pub fn inode_on_sb<T: crate::os::super_block::SuperOps>(&self, sb: &crate::os::super_block::SuperBlock<T>)
+        -> Option<&T::Inode>
+    {
+        unsafe {
+            let inode = (*self.as_ptr()).f_inode;
+            if !inode.is_null() && (*inode).i_sb == sb.as_ptr() {
+                Some(&*inode.cast::<T::Inode>())
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Drop any cached child dentry named @name under this directory file's
+    /// dentry (caller must hold the directory's i_rwsem).
+    #[cfg(kernel)]
+    pub fn drop_dentry_child(&self, name: &crate::util::os_str::OsStr, casefold: bool) {
+        let d = unsafe { Dentry::<Any>::borrow_raw(self.dentry()) };
+        d.drop_child(name);
+        if casefold {
+            d.shrink_children();
+        }
+    }
+
     /// The dentry it was opened by.
     #[cfg(kernel)]
     pub fn dentry(&self) -> *mut c::dentry {

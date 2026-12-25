@@ -145,6 +145,10 @@ ioctl! {
      * ownership or CAP_FOWNER, like chattr.
      */
     BCHFS_IOC_CLEAR_DAMAGE		= _IO(0xbc, 71),
+    BCHFS_IOC_SUBVOL_DIFF		= _IOWR(0xbc, 73, IoctlSubvolDiff),
+    BCHFS_IOC_EXTENT_DIFF		= _IOWR(0xbc, 74, IoctlExtentDiff),
+    BCHFS_IOC_COMMIT_TMPFILE		= _IOW(0xbc, 75, IoctlCommitTmpfile),
+    BCHFS_IOC_GET_CHANGE_COOKIE		= _IOR(0xbc, 76, u64),
 }
 
 /*
@@ -1136,4 +1140,196 @@ pub struct IoctlQueryBtreeKeys {
     pub buf: u64,
     pub buf_size: u32,
     pub used: u32,
+}
+
+/// BCHFS_IOC_SUBVOL_DIFF's @flags.
+#[stable_enum(closed)]
+#[mask(SubvolDiffFlags: u32)]
+#[repr(u32)]
+pub enum SubvolDiffFlag {
+    INCLUDE_DELETED = 0,
+    REGULAR_ONLY = 1,
+}
+
+/// BCHFS_IOC_SUBVOL_DIFF entry @change_mask bits.
+pub const SUBVOL_DIFF_CHANGE_CREATED: u32      = 1 << 0;
+pub const SUBVOL_DIFF_CHANGE_MODIFIED: u32     = 1 << 1;
+pub const SUBVOL_DIFF_CHANGE_META_CHANGED: u32 = 1 << 2;
+pub const SUBVOL_DIFF_CHANGE_DELETED: u32      = 1 << 3;
+pub const SUBVOL_DIFF_CHANGE_RENAMED: u32      = 1 << 4;
+
+/*
+ * BCHFS_IOC_SUBVOL_DIFF: non-privileged incremental change enumeration for
+ * a directory subtree (by since_journal_seq and/or old_snapshot_subvol).
+ */
+#[repr(C)]
+#[derive(Clone, Copy, Default, MaybeZeroable, Plain, TypeInfo)]
+pub struct IoctlSubvolDiff {
+    pub since_journal_seq: u64,
+    pub old_snapshot_subvol: u32,
+    pub flags: SubvolDiffFlags,
+    pub cursor_inum: u64,
+    pub cur_journal_seq: u64,
+    pub buf: u64,
+    pub buf_size: u32,
+    pub used: u32,
+}
+
+#[unsized_vstruct(bytes = reclen)]
+#[repr(C)]
+#[derive(Clone, Copy, Default, MaybeZeroable, Plain, TypeInfo)]
+pub struct IoctlSubvolDiffEntry {
+    pub reclen: u32,
+    pub change_mask: u32,
+    pub inum: u64,
+    pub bi_journal_seq: u64,
+    pub bi_version: u64,
+    pub bi_size: u64,
+    pub bi_mtime_ns: i64,
+    pub bi_mode: u32,
+    pub d_type: u8,
+    pub pad: [u8; 3],
+    pub path: [u8; 0],
+}
+
+/// BCHFS_IOC_EXTENT_DIFF's @flags.
+#[stable_enum(closed)]
+#[mask(ExtentDiffFlags: u32)]
+#[repr(u32)]
+pub enum ExtentDiffFlag {
+    SYNC = 0,
+    INCLUDE_CSUM = 1,
+    COALESCE = 2,
+}
+
+/// BCHFS_IOC_EXTENT_DIFF range @kind values.
+pub const EXTENT_DIFF_KIND_DATA: u8     = 0;
+pub const EXTENT_DIFF_KIND_HOLE: u8     = 1;
+pub const EXTENT_DIFF_KIND_INLINE: u8   = 2;
+pub const EXTENT_DIFF_KIND_DELALLOC: u8 = 3;
+
+/*
+ * BCHFS_IOC_EXTENT_DIFF: non-privileged file-level dirty extent range map.
+ */
+#[repr(C)]
+#[derive(Clone, Copy, Default, MaybeZeroable, Plain, TypeInfo)]
+pub struct IoctlExtentDiff {
+    pub old_snapshot_subvol: u32,
+    pub flags: ExtentDiffFlags,
+    pub since_bversion_lo: u64,
+    pub since_bversion_hi: u32,
+    pub cur_bversion_hi: u32,
+    pub cur_bversion_lo: u64,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub buf: u64,
+    pub buf_size: u32,
+    pub used: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, MaybeZeroable, Plain, TypeInfo)]
+pub struct IoctlExtentDiffRange {
+    pub offset: u64,
+    pub len: u64,
+    pub bversion_lo: u64,
+    pub bversion_hi: u32,
+    pub kind: u8,
+    pub csum_type: u8,
+    pub pad: u16,
+    pub csum_lo: u64,
+    pub csum_hi: u64,
+}
+
+/// BCHFS_IOC_COMMIT_TMPFILE's @flags.
+#[stable_enum(closed)]
+#[mask(CommitTmpfileFlags: u32)]
+#[repr(u32)]
+pub enum CommitTmpfileFlag {
+    REPLACE = 0,
+    REINHERIT_OPTS = 1,
+    SYNC_DATA = 2,
+}
+
+/*
+ * BCHFS_IOC_COMMIT_TMPFILE: single-transaction atomic commit of an O_TMPFILE
+ * into a target directory, with optional atomic replace and option reinheritance.
+ */
+#[repr(C)]
+#[derive(Clone, Copy, Default, MaybeZeroable, Plain, TypeInfo)]
+pub struct IoctlCommitTmpfile {
+    pub tmpfd: u32,
+    pub flags: CommitTmpfileFlags,
+    pub name_ptr: u64,
+    pub pad: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<IoctlSubvolDiff>() == 48);
+const _: () = assert!(core::mem::size_of::<IoctlSubvolDiffEntryHead>() == 56);
+const _: () = assert!(core::mem::size_of::<IoctlExtentDiff>() == 64);
+const _: () = assert!(core::mem::size_of::<IoctlExtentDiffRange>() == 48);
+const _: () = assert!(core::mem::size_of::<IoctlCommitTmpfile>() == 24);
+
+#[cfg(test)]
+mod sync_abi_tests {
+    use super::*;
+    use crate::util::ioctl::Ioctl;
+    use core::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn sync_ioctl_abi_layout_and_opcodes() {
+        assert_eq!(size_of::<IoctlSubvolDiff>(), 48);
+        assert_eq!(align_of::<IoctlSubvolDiff>(), 8);
+        assert_eq!(offset_of!(IoctlSubvolDiff, since_journal_seq), 0);
+        assert_eq!(offset_of!(IoctlSubvolDiff, old_snapshot_subvol), 8);
+        assert_eq!(offset_of!(IoctlSubvolDiff, flags), 12);
+        assert_eq!(offset_of!(IoctlSubvolDiff, cursor_inum), 16);
+        assert_eq!(offset_of!(IoctlSubvolDiff, cur_journal_seq), 24);
+        assert_eq!(offset_of!(IoctlSubvolDiff, buf), 32);
+        assert_eq!(offset_of!(IoctlSubvolDiff, buf_size), 40);
+        assert_eq!(offset_of!(IoctlSubvolDiff, used), 44);
+
+        assert_eq!(size_of::<IoctlSubvolDiffEntryHead>(), 56);
+        assert_eq!(align_of::<IoctlSubvolDiffEntryHead>(), 8);
+        assert_eq!(offset_of!(IoctlSubvolDiffEntryHead, bi_version), 24);
+        assert_eq!(offset_of!(IoctlSubvolDiffEntryHead, bi_mtime_ns), 40);
+        assert_eq!(offset_of!(IoctlSubvolDiffEntryHead, d_type), 52);
+
+        assert_eq!(size_of::<IoctlExtentDiff>(), 64);
+        assert_eq!(align_of::<IoctlExtentDiff>(), 8);
+        assert_eq!(offset_of!(IoctlExtentDiff, cur_bversion_lo), 24);
+        assert_eq!(offset_of!(IoctlExtentDiff, start_offset), 32);
+        assert_eq!(offset_of!(IoctlExtentDiff, used), 60);
+
+        assert_eq!(size_of::<IoctlExtentDiffRange>(), 48);
+        assert_eq!(align_of::<IoctlExtentDiffRange>(), 8);
+        assert_eq!(offset_of!(IoctlExtentDiffRange, kind), 28);
+        assert_eq!(offset_of!(IoctlExtentDiffRange, csum_lo), 32);
+
+        assert_eq!(size_of::<IoctlCommitTmpfile>(), 24);
+        assert_eq!(align_of::<IoctlCommitTmpfile>(), 8);
+        assert_eq!(offset_of!(IoctlCommitTmpfile, name_ptr), 8);
+        assert_eq!(offset_of!(IoctlCommitTmpfile, pad), 16);
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert_eq!(<BCHFS_IOC_SUBVOL_DIFF as Ioctl>::OPCODE, 0xc030_bc49);
+            assert_eq!(<BCHFS_IOC_EXTENT_DIFF as Ioctl>::OPCODE, 0xc040_bc4a);
+            assert_eq!(<BCHFS_IOC_COMMIT_TMPFILE as Ioctl>::OPCODE, 0x4018_bc4b);
+            assert_eq!(<BCHFS_IOC_GET_CHANGE_COOKIE as Ioctl>::OPCODE, 0x8008_bc4c);
+        }
+    }
+
+    #[test]
+    fn background_min_size_opt_is_runtime_and_human_readable() {
+        use crate::opts::{opt, Opt, OptFlags, OptValue, DEFAULTS};
+        let o = &opt::background_min_size;
+        assert_eq!(o.name(), "background_min_size");
+        assert!(o.flags().contains(OptFlags::mount | OptFlags::runtime | OptFlags::human_readable));
+        assert!(!o.flags().contains(OptFlags::format));
+        assert_eq!(DEFAULTS.background_min_size, 0);
+        assert!(matches!(o.parse(None, Some(b"64k"), None).unwrap(), OptValue::background_min_size(65536)));
+        assert!(matches!(o.parse(None, Some(b"1M"), None).unwrap(), OptValue::background_min_size(1_048_576)));
+        assert!(matches!(o.parse(None, Some(b"0"), None).unwrap(), OptValue::background_min_size(0)));
+    }
 }

@@ -713,6 +713,42 @@ impl<A> Mapping<A> {
         });
     }
 
+    /// First contiguous run of genuinely dirty folios (`folio.dirty()`) in
+    /// `[start_sec, end_sec)` (512B sectors), or an empty range at `end_sec`.
+    pub fn next_dirty_range(self, start_sec: u64, end_sec: u64) -> core::ops::Range<u64> {
+        if start_sec >= end_sec || unsafe { (*self.as_ptr()).nrpages == 0 } {
+            return end_sec..end_sec;
+        }
+        let page_shift = c::PAGE_SHIFT as u32;
+        let start_idx = (start_sec << 9) >> page_shift;
+        let end_idx = if end_sec == u64::MAX {
+            u64::MAX
+        } else {
+            ((end_sec << 9).saturating_sub(1)) >> page_shift
+        };
+        let mut run: Option<core::ops::Range<u64>> = None;
+        let Ok(_) = self.walk_folios(start_idx, end_idx, |folio| {
+            let raw = folio.0.as_ptr();
+            if unsafe { c::folio_test_dirty(raw) } {
+                let pos = unsafe { c::folio_pos(raw) } as u64;
+                let size = unsafe { c::folio_size(raw) } as u64;
+                let f_start = (pos >> 9).max(start_sec);
+                let f_end = ((pos + size) >> 9).min(end_sec);
+                if f_start < f_end {
+                    match &mut run {
+                        Some(r) if r.end == f_start => r.end = f_end,
+                        Some(_) => return Ok::<_, core::convert::Infallible>(ControlFlow::Break(())),
+                        None => run = Some(f_start..f_end),
+                    }
+                }
+            } else if run.is_some() {
+                return Ok(ControlFlow::Break(()));
+            }
+            Ok(ControlFlow::Continue(()))
+        });
+        run.unwrap_or(end_sec..end_sec)
+    }
+
     /// The folio at @index, if there is one: filemap_lock_folio().
     pub fn lock_folio(self, index: u64) -> Option<LockedFolio<A>> {
         let folio = unsafe { c::filemap_lock_folio(self.as_ptr(), index as _) };

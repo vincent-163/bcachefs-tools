@@ -1716,6 +1716,7 @@ pub fn init_late(
     inode.bi_mtime = now;
     inode.bi_ctime = now;
     inode.bi_otime = now;
+    inode.bi_version = 1;
 
     if let Some(parent) = parent {
         if parent.bi_mode & S_ISGID != umode_t(0) {

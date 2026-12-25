@@ -100,6 +100,7 @@ pub(super) fn write_end(inode: &InodeInfo, folio: LockedFolio, mut begun: KBox<W
         begun.res.dirty(FolioSpan { folio: &folio, offset, len: copied });
 
         inode.ei_last_dirtied.set(current_id() as _);
+        inode.bump_version();
     }
 
     drop(folio);
@@ -153,6 +154,7 @@ fn write_contig_folios(inode: &InodeInfo, mapping: Mapping, iter: &mut IovIter<'
     inode.v.size_extend(w.end());
     w.dirty(res);
     inode.ei_last_dirtied.set(current_id() as _);
+    inode.bump_version();
 
     Ok(copied)
 }

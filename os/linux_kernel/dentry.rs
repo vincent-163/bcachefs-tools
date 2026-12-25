@@ -140,6 +140,29 @@ impl<'a, I> Dentry<'a, I> {
         unsafe { c::shrink_dcache_parent(self.raw) }
     }
 
+    /// Drop any cached child dentry named @name under this directory (caller
+    /// must hold the directory's i_rwsem).
+    pub fn drop_child(&self, name: &OsStr) {
+        let bytes = name.as_bytes();
+        let hash = unsafe { c::full_name_hash(self.raw.cast(), bytes.as_ptr().cast(), bytes.len() as u32) };
+        let q = c::qstr {
+            __bindgen_anon_1: c::qstr__bindgen_ty_1 {
+                __bindgen_anon_1: c::qstr__bindgen_ty_1__bindgen_ty_1 {
+                    hash,
+                    len: bytes.len() as u32,
+                },
+            },
+            name: bytes.as_ptr(),
+        };
+        let child = unsafe { c::d_lookup(self.raw, &q) };
+        if !child.is_null() {
+            unsafe {
+                c::d_drop(child);
+                c::dput(child);
+            }
+        }
+    }
+
     pub(crate) fn d_lock(&self) -> &Locked<SpinLockIrq> {
         // SAFETY: referenced, so live; d_lock is a #define, d_lockref.lock, and
         // SpinLockIrq is the kernel's spinlock_t, in an Opaque

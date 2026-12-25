@@ -70,6 +70,11 @@ fn opt_hook_io(fs: &Fs, ca: Option<&Dev>, inum: u64, opt: &dyn Opt, v: Option<Op
         opt::metadata_target::INDEX |
         opt::metadata_checksum::INDEX |
         opt::metadata_replicas::INDEX => bracket(S::Metadata)?,
+        opt::background_min_size::INDEX => {
+            if post {
+                let _ = fs.reconcile_pending_wakeup();
+            }
+        }
         opt::durability::INDEX => {
             if let (false, Some(OptValue::durability(d))) = (post, v) &&
                d > ca.expect("a device option").mi.get().durability {

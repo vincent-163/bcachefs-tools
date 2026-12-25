@@ -21,32 +21,36 @@
 
 #![allow(non_camel_case_types)]
 
-use crate::btree::iter::{BtreeIter, BtreeIterFlags, CommitFlags, TransAttempt};
+use crate::btree::iter::{BtreeIter, BtreeIterFlags, CommitFlags, CommitOpts, TransAttempt};
 use crate::c;
 use crate::os::kernel::FSLABEL_MAX;
 use crate::alloc::disk_groups_format;
-use crate::bcachefs_ioctl::{IoctlPreadRaw, IoctlSubvolume, IoctlSubvolumeV2,
+use crate::bcachefs_ioctl::{CommitTmpfileFlags, ExtentDiffFlags, IoctlCommitTmpfile,
+    IoctlPreadRaw, IoctlSubvolume, IoctlSubvolumeV2,
     FSOP_GOING_FLAGS_DEFAULT, FSOP_GOING_FLAGS_LOGFLUSH, FSOP_GOING_FLAGS_NOLOGFLUSH,
     PreadRawFlags, BCH_IOCTL_SNAPSHOT_TREE, BCH_IOCTL_SNAPSHOT_TREE_v2,
     BCH_IOCTL_SUBVOLUME_CREATE, BCH_IOCTL_SUBVOLUME_CREATE_v2, BCH_IOCTL_SUBVOLUME_DESTROY,
     BCH_IOCTL_SUBVOLUME_DESTROY_v2, BCH_IOCTL_SUBVOLUME_LIST, BCH_IOCTL_SUBVOLUME_TO_PATH,
-    BCHFS_IOC_CLEAR_DAMAGE, BCHFS_IOC_GET_DAMAGE, BCHFS_IOC_PREAD_RAW,
+    BCHFS_IOC_CLEAR_DAMAGE, BCHFS_IOC_COMMIT_TMPFILE, BCHFS_IOC_EXTENT_DIFF,
+    BCHFS_IOC_GET_CHANGE_COOKIE, BCHFS_IOC_GET_DAMAGE, BCHFS_IOC_PREAD_RAW,
     BCHFS_IOC_PROPAGATE_REFLINK_P_OPTS, BCHFS_IOC_READDIR_FLAGS, BCHFS_IOC_REINHERIT_ATTRS,
-    BCHFS_IOC_SET_REFLINK_P_MAY_UPDATE_OPTS, BCHFS_IOC_UNPOISON, FS_IOC_GOINGDOWN};
+    BCHFS_IOC_SET_REFLINK_P_MAY_UPDATE_OPTS, BCHFS_IOC_SUBVOL_DIFF, BCHFS_IOC_UNPOISON,
+    FS_IOC_GOINGDOWN};
 use crate::data::{extents::ReadFlags, read::ReadErrReport};
 use crate::posix::dirent_format::{DType, DIRENT_NAME_MAX};
 use crate::posix::dev::dev_t;
 use crate::posix::mode::{umode_t, S_IFDIR};
 use crate::posix::dirent::Dirent;
-use crate::posix::inode::find_by_inum_snapshot;
+use crate::posix::inode::{find_by_inum_snapshot, InodeUnpacked};
 use crate::posix::namei::{CreateFlags, PathUp};
 use crate::snapshots::subvolume::{self, SubvolInum};
 use crate::posix::{dirent, str_hash, namei};
 use crate::errcode::{Errcode, BchError, Found};
 use crate::fs::Fs;
-use crate::posix::inode_opts::reinherit_attrs as reinherit;
+use crate::posix::inode_opts::{reinherit_attrs as reinherit, InodeOptChange};
 use crate::util::os_str::{OsStr, OsStrExt};
-use crate::posix::ioctl::{get_damage, get_label, readdir_flags, reflink_p_propagate_opts, reflink_p_set_may_update_opts, snapshot_tree_v1, snapshot_tree_v2, subvolume_list, subvolume_to_path, unpoison};
+use crate::posix::ioctl::{extent_diff, get_damage, get_label, readdir_flags, reflink_p_propagate_opts, reflink_p_set_may_update_opts, snapshot_tree_v1, snapshot_tree_v2, subvol_diff, subvolume_list, subvolume_to_path, unpoison};
+use crate::os::iattr::{ATTR_CTIME, ATTR_MTIME, ATTR_SIZE};
 use crate::init::{chardev::{ioctl_ret, copy_err_msg, fs_ioctl, ErrMsg, V2}, damage};
 use crate::util::alloc::Vec;
 use crate::os::file::File;
@@ -121,6 +125,43 @@ fn file_ioctl(file: &File, inode: &InodeInfo, regular: Option<&File<InodeFile>>,
             BCHFS_IOC_READDIR_FLAGS::arg(user, |a| readdir_flags(fs, dir, is_dir,
                 |t, n, out| readdir_visible(t, caller, n, dir, out), a))
         }
+        <BCHFS_IOC_SUBVOL_DIFF as Ioctl>::OPCODE => {
+            let (dir, caller) = (inode.inum(), file.caller());
+            let is_dir = inode.vfs().is_dir();
+            BCHFS_IOC_SUBVOL_DIFF::arg(user, |a| subvol_diff(
+                fs, dir, is_dir,
+                |t, n, root, opened, out| subvol_diff_visible(t, caller, n, root, opened, out),
+                |t, old_root| check_old_subvol_access(t, caller, old_root),
+                a,
+            ))
+        }
+        <BCHFS_IOC_EXTENT_DIFF as Ioctl>::OPCODE =>
+            BCHFS_IOC_EXTENT_DIFF::arg(user, |a| match regular {
+                Some(reg) => {
+                    // FMODE_READ = 0x1 (Linux include/linux/fs.h)
+                    if reg.mode() & 0x1 == 0 {
+                        return Err(Errno::EBADF.into());
+                    }
+                    let arg_preview = a.read()?;
+                    if let Some(flags) = arg_preview.flags.known() {
+                        if flags.contains(ExtentDiffFlags::SYNC) {
+                            inode.vfs().write_and_wait()?;
+                        }
+                    }
+                    let caller = file.caller();
+                    extent_diff(
+                        fs, inode.inum(),
+                        |t, start, end| t.drop_locks_do(|| Ok(inode.v.mapping().next_dirty_range(start, end))),
+                        |t, old_root| check_old_subvol_access(t, caller, old_root),
+                        a,
+                    )
+                }
+                None => Err(Errno::EINVAL.into()),
+            }),
+        <BCHFS_IOC_COMMIT_TMPFILE as Ioctl>::OPCODE =>
+            BCHFS_IOC_COMMIT_TMPFILE::input(user, |a| commit_tmpfile(file, inode, a)),
+        <BCHFS_IOC_GET_CHANGE_COOKIE as Ioctl>::OPCODE =>
+            BCHFS_IOC_GET_CHANGE_COOKIE::output(user, || Ok(inode.change_cookie())),
         <BCH_IOCTL_SUBVOLUME_LIST as Ioctl>::OPCODE => {
             let (start, caller) = (subvol_root(fs, subvol)?, file.caller());
             BCH_IOCTL_SUBVOLUME_LIST::arg(user, |a| subvolume_list(fs, subvol,
@@ -588,4 +629,151 @@ fn subvol_visible(t: &TransAttempt<'_, '_>, caller: Caller<'_>, root: SubvolInum
                   out: &mut Printbuf) -> Result<bool, BchError> {
     let Some(w) = WalkDown::find(t, root, start)? else { return Ok(false) };
     w.visible(t, caller, c::MAY_EXEC, 0, out)
+}
+
+/// BCHFS_IOC_SUBVOL_DIFF's entry visibility check relative to @root.
+fn subvol_diff_visible(t: &TransAttempt<'_, '_>, caller: Caller<'_>, n: SubvolInum,
+                       root: SubvolInum, opened: bool, out: &mut Printbuf)
+    -> Result<Option<DType>, BchError>
+{
+    let Some(w) = WalkDown::find(t, n, root)? else { return Ok(None) };
+    let Some(d_type) = w.d_type else { return Ok(None) };
+    let opened_mask = if opened { c::MAY_READ } else { 0 };
+    Ok(w.visible(t, caller, c::MAY_READ, opened_mask, out)?.then_some(d_type))
+}
+
+/// Verify the caller may inspect @old_root (a snapshot subvolume's root inode).
+fn check_old_subvol_access(t: &TransAttempt<'_, '_>, caller: Caller<'_>, old_root: SubvolInum)
+    -> Result<(), BchError>
+{
+    let root = InodeInfo::get_trans(t, old_root)?;
+    t.unlock();
+    let allowed = capable(Capability::SysAdmin) ||
+        caller.owns(root.vfs()) ||
+        caller.may(root.vfs(), c::MAY_EXEC).is_ok();
+    t.relock()?;
+    if allowed { Ok(()) } else { Err(Errno::EACCES.into()) }
+}
+
+/// BCHFS_IOC_COMMIT_TMPFILE: atomically link/replace an unlinked O_TMPFILE
+/// into @dir as @a.name_ptr in a single B-tree transaction, with optional
+/// option reinheritance and reconcile propagation.
+fn commit_tmpfile(dir_file: &File, dir: &InodeInfo, a: IoctlCommitTmpfile)
+    -> Result<(), BchError>
+{
+    if !dir.vfs().is_dir() {
+        return Err(Errno::ENOTDIR.into());
+    }
+    let Some(flags) = a.flags.known().filter(|_| a.pad == 0 && a.name_ptr != 0) else {
+        return Err(Errno::EINVAL.into());
+    };
+
+    let name_buf = UserStr::read(a.name_ptr, DIRENT_NAME_MAX as usize + 1)?;
+    let name_bytes = name_buf.as_cstr().to_bytes();
+    if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." || name_bytes.contains(&b'/') {
+        return Err(Errno::EINVAL.into());
+    }
+    let name = OsStr::from_bytes(name_bytes);
+
+    let tmp_file = File::fget(a.tmpfd)?;
+    if !tmp_file.same_mount(dir_file) {
+        return Err(Errno::EXDEV.into());
+    }
+    let Some(tmp_inode) = tmp_file.inode_on_sb(dir.sb()) else {
+        return Err(Errno::EXDEV.into());
+    };
+    if !tmp_inode.vfs().is_reg() {
+        return Err(Errno::EINVAL.into());
+    }
+    if dir.inum().subvol != tmp_inode.inum().subvol {
+        return Err(Errno::EXDEV.into());
+    }
+
+    let caller = dir_file.caller();
+    caller.may(dir.vfs(), c::MAY_WRITE | c::MAY_EXEC)?;
+    if !caller.owns(tmp_inode.vfs()) {
+        return Err(Errno::EPERM.into());
+    }
+
+    let _write = WriteAccess::get(dir_file)?;
+    let replace = flags.contains(CommitTmpfileFlags::REPLACE);
+    let reinherit = flags.contains(CommitTmpfileFlags::REINHERIT_OPTS);
+
+    if flags.contains(CommitTmpfileFlags::SYNC_DATA) || replace {
+        tmp_inode.vfs().write_and_wait()?;
+    }
+
+    let fs = dir.fs();
+    let _dir_v_lock = dir.vfs().lock();
+
+    let hash = str_hash::hash_info_init(fs, &dir.inode())?;
+    let existing_inum = dirent::lookup(fs, dir.inum(), &hash, name).found()?;
+    let victim_inode = match existing_inum {
+        Some(inum) => {
+            if !replace {
+                return Err(Errno::EEXIST.into());
+            }
+            if inum.subvol != dir.inum().subvol {
+                return Err(Errno::EISDIR.into());
+            }
+            let v = InodeInfo::get(fs, inum)?;
+            if v.vfs().is_dir() {
+                return Err(Errno::EISDIR.into());
+            }
+            Some(v)
+        }
+        None => None,
+    };
+
+    let locks = InodeInfo::update_lock_all([dir, tmp_inode, victim_inode.as_deref().unwrap_or(tmp_inode)]);
+    if reinherit {
+        locks.get(tmp_inode).inherit_project(dir)?;
+    }
+
+    let mut dir_u = InodeUnpacked::default();
+    let mut tmp_u = InodeUnpacked::default();
+    let mut victim_u = InodeUnpacked::default();
+    let mut victim_inum = None;
+    let mut opt_change = InodeOptChange::new();
+
+    let ret = (|| {
+        let trans = btree_trans!(fs);
+        trans.lockrestart_do(|t| {
+            opt_change = InodeOptChange::new();
+            dir.fold_times_trans(t)?;
+            tmp_inode.fold_times_trans(t)?;
+            if let Some(v) = &victim_inode {
+                v.fold_times_trans(t)?;
+            }
+            namei::commit_tmpfile_trans(
+                t, dir.inum(), &mut dir_u,
+                tmp_inode.inum(), &mut tmp_u,
+                name, replace, reinherit,
+                &mut opt_change, &mut victim_inum, &mut victim_u,
+            )?;
+            t.commit(None, CommitOpts::new())
+        })?;
+
+        dir.update_after_write(&trans, &dir_u, ATTR_MTIME | ATTR_CTIME | ATTR_SIZE);
+        tmp_inode.update_after_write(&trans, &tmp_u, ATTR_CTIME);
+        if let Some(v) = &victim_inode {
+            if victim_inum == Some(v.inum()) {
+                v.update_after_write(&trans, &victim_u, ATTR_CTIME);
+            }
+        }
+        opt_change.finish(&trans)
+    })();
+
+    if reinherit {
+        let _ = locks.get(tmp_inode).quota_transfer(
+            crate::posix::quota::qid(&tmp_inode.inode()),
+            crate::posix::quota_format::QuotaTypes::QTYP_PRJ,
+            crate::posix::quota::QuotaAcctMode::NOCHECK,
+        );
+    }
+    ret?;
+    drop(locks);
+
+    dir_file.drop_dentry_child(name, dir.vfs().flag(c::S_CASEFOLD));
+    Ok(())
 }

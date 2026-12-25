@@ -171,6 +171,7 @@ impl VmOps for InodeInfo {
         }
 
         inode.ei_last_dirtied.set(current_id() as _);
+        inode.bump_version();
 
         res.dirty(span);
         drop(res);

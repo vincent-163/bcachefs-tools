@@ -437,6 +437,7 @@ impl InodeInfo {
             lock.write_inode(ATTR_MTIME | ATTR_CTIME, |t, bi| {
                 bi.bi_mtime = t.fs().current_time();
                 bi.bi_ctime = bi.bi_mtime;
+                bi.bi_version = bi.bi_version.wrapping_add(1);
                 Ok(())
             })
         }
@@ -841,6 +842,9 @@ pub(super) fn remap_file_range(src: &InodeInfo, file_src: &File, pos_src: i64, f
     src.clear_reserved();
 
     dst.vfs().size_extend(pos_dst + ret);
+    if ret != 0 && remap_flags & c::REMAP_FILE_DEDUP == 0 {
+        dst.bump_version();
+    }
 
     if file_dst.is_dsync() {
         dst.flush(&mut 0)?;

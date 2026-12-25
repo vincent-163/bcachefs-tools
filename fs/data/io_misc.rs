@@ -238,6 +238,7 @@ fn truncate_set_isize(t: &TransAttempt<'_, '_>, inum: SubvolInum, new_i_size: u6
                                        warn.then_some(c"truncate_set_isize"))?;
 
     inode_u.bi_size = new_i_size;
+    inode_u.bi_version = inode_u.bi_version.wrapping_add(1);
     inode::write(t, &mut iter, &mut inode_u)
 }
 
@@ -331,6 +332,7 @@ fn adjust_i_size(t: &TransAttempt<'_, '_>, inum: SubvolInum, offset: u64, len: i
     let now = t.fs().current_time();
     inode_u.bi_mtime = now;
     inode_u.bi_ctime = now;
+    inode_u.bi_version = inode_u.bi_version.wrapping_add(1);
 
     inode::write(t, &mut iter, &mut inode_u)
 }

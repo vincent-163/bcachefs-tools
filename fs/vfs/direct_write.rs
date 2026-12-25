@@ -13,7 +13,7 @@ use crate::btree::{bkey::{pos, spos}, iter::{BtreeIter, BtreeIterFlags}};
 use crate::btree_trans;
 use crate::c;
 use crate::util::errno::Errno;
-use crate::alloc::{buckets::ReservationFlags, capacity::DiskReservation, write_point::WritePointSpecifier};
+use crate::alloc::{buckets::ReservationFlags, capacity::DiskReservation};
 use crate::snapshots::{subvolume::SubvolInum, subvolume};
 use crate::data::durability::BkeyVDurability;
 use crate::data::write::{write, WriteBio, WriteFor, WriteArgs, Written, WriteFlags as w};
@@ -166,6 +166,9 @@ fn dio_write_end<P: UserPage>(dio: &mut Dio<P>, written: &Written) {
 
     dio.pos += u64::from(written.sectors) << 9;
     dio.written += u64::from(written.sectors);
+    if written.sectors != 0 && written.ret.is_ok() {
+        inode.bump_version();
+    }
 
     if dio.extending {
         inode.v.size_extend(dio.pos);
@@ -247,7 +250,8 @@ async fn dio_write_loop<P: UserPage>(d: &mut Dio<P>, write_ref: &WriteRef, end: 
     let inode = mapping.inode();
     let opts = inode.io_opts();
     // its caller's, not a worker's: every bio of the dio to the same one
-    let write_point = WritePointSpecifier::hashed(current_id());
+    // (or lifetime-hint-selected write point if fcntl(F_SET_RW_HINT) was set)
+    let write_point = inode.write_point(current_id());
 
     // if there's more than the first bio's pages, an async kiocb's iovec -
     // which may be on its caller's stack - is copied
@@ -258,7 +262,7 @@ async fn dio_write_loop<P: UserPage>(d: &mut Dio<P>, write_ref: &WriteRef, end: 
 
     loop {
         let op = &mut WriteArgs::new(write_ref, opts);
-        op.target      = op.opts.foreground_target;
+        op.target      = inode.effective_foreground_target(&op.opts);
         op.write_point = write_point;
         op.bits.set_nr_replicas(op.opts.data_replicas);
         op.subvol      = inode.inum().subvol;

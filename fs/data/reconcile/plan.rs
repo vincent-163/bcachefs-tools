@@ -56,9 +56,11 @@ use crate::btree::bkey::{BkeySC, BkeyV};
 use sum_refinements::Form;
 use crate::btree::bkey_buf::BkeyBuf;
 use crate::btree::interior::node_key_eq;
-use crate::btree::iter::{BtreeIter, CommitFlags, TransAttempt, TransBkey, UpdateTriggerFlags};
+use crate::btree::iter::{BtreeIter, BtreeIterFlags, CommitFlags, TransAttempt, TransBkey, UpdateTriggerFlags};
 use crate::util::errno::Errno;
-use crate::data::extents::BkeyDurability;
+use crate::data::extents::{BkeyDurability, UserData};
+use crate::posix::inode;
+use crate::errcode::Found;
 use crate::data::extents_format::BKEY_EXTENT_U64s_MAX;
 use crate::data::reconcile::format::{ExtentReconcile, ReconcileOpt, ReconcileOpts, ReconcileWorkId};
 use crate::data::reconcile::work::ReconcileScan;
@@ -93,6 +95,9 @@ pub enum ParkReason<'a> {
     /// It can't be read until a device in the mask, offline, is back:
     /// park_for_devs().
     DevsOffline(DevsMask),
+    /// File size is below runtime `background_min_size` threshold and extent
+    /// already resides on a fast tier.
+    SmallFile { size: u64, min_size: u64 },
 }
 
 pub enum Plan {
@@ -116,6 +121,34 @@ pub fn plan(t: &TransAttempt<'_, '_>, k: BkeySC<'_>, opts: &IoOpts) -> Result<Pl
     // its stripes are being raised, which makes up its shortfall
     if only(o::data_replicas) && k.durability(t)?.stripes_raising {
         return Ok(Plan::Nothing);
+    }
+
+    // Small-file tier pinning (`background_min_size`): when a regular file is
+    // below the runtime size threshold and only needs background_target
+    // migration (not hipri/replicas/EC/evacuation), keep it parked on its
+    // fast tier device instead of migrating it to the cold background_target.
+    let min_size = fs.opts.background_min_size.get();
+    if min_size > 0 && !r.hipri() && k.is::<UserData>() &&
+       only(o::background_target) && r.background_target() != TargetEncoded::NONE {
+        if let Some(bi) = inode::find_by_inum_snapshot(t, k.k.p.inode, k.k.p.snapshot,
+                                                       BtreeIterFlags::CACHED).found()? {
+            if bi.bi_size < min_size {
+                let bg = crate::alloc::disk_groups::Target::from(r.background_target());
+                let on_fast_tier = {
+                    let rcu = read_lock();
+                    kp.ptrs_decoded(fs).any(|d| {
+                        let dev = u32::from(d.p.ptr.dev());
+                        !d.p.ptr.cached() &&
+                        dev != MEMBER_INVALID &&
+                        !fs.dev_bad_or_evacuating(dev, &rcu) &&
+                        !fs.dev_in_target(dev, bg, &rcu)
+                    })
+                };
+                if on_fast_tier {
+                    return Ok(Plan::Park(ParkReason::SmallFile { size: bi.bi_size, min_size }));
+                }
+            }
+        }
     }
 
     let mut d = DataUpdateOpts {
@@ -365,6 +398,10 @@ pub fn park(t: &TransAttempt<'_, '_>, iter: &BtreeIter<'_>, level: u32, k: BkeyS
                 write!(out, " {d}");
             }
             write!(out, " is online\n{}", k.to_text(fs));
+        }
+        ParkReason::SmallFile { size, min_size } => {
+            write!(out, "small file ({size} < background_min_size {min_size}), staying on fast tier\n{}",
+                   k.to_text(fs));
         }
     });
     if let Some(restart) = restart {

@@ -219,6 +219,7 @@ pub fn create_trans(
         inode::nlink_add(t, dir_u, new_inode.is_subdir_for_nlink() as i32)?;
         dir_u.bi_mtime = now;
         dir_u.bi_ctime = now;
+        dir_u.bi_version = dir_u.bi_version.wrapping_add(1);
 
         let mut dir_offset = 0;
         dirent::create_snapshot(t, dir.subvol, dir_snapshot, dir_u, name, dir_target, &mut dir_offset,
@@ -271,6 +272,7 @@ pub fn link_trans(
     inode::peek_into(t, &mut inode_iter, inum, BtreeIterFlags::INTENT, inode_u)?;
 
     inode_u.bi_ctime = now;
+    inode_u.bi_version = inode_u.bi_version.wrapping_add(1);
     inode::nlink_inc(t, inode_u)?;
 
     inode::peek_into(t, &mut dir_iter, dir, BtreeIterFlags::INTENT, dir_u)?;
@@ -291,6 +293,117 @@ pub fn link_trans(
 
     inode::write(t, &mut dir_iter, dir_u)?;
     inode::write(t, &mut inode_iter, inode_u)
+}
+
+/// Atomically commit an unlinked O_TMPFILE regular inode @tmp_inum into
+/// directory @dir as @name in a single B-tree transaction.
+///
+/// - If @replace is true and a non-directory entry already exists at @name,
+///   it is atomically replaced in the same transaction (victim returned in
+///   @victim_inum_out / @victim_u_out).
+/// - If @reinherit is true, @tmp_inum re-inherits @dir's IO options in the
+///   same transaction and records any reconcile change in @opt_change.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_tmpfile_trans(
+    t:               &TransAttempt<'_, '_>,
+    dir:             SubvolInum,
+    dir_u:           &mut InodeUnpacked,
+    tmp_inum:        SubvolInum,
+    tmp_u:           &mut InodeUnpacked,
+    name:            &OsStr,
+    replace:         bool,
+    reinherit:       bool,
+    opt_change:      &mut InodeOptChange,
+    victim_inum_out: &mut Option<SubvolInum>,
+    victim_u_out:    &mut InodeUnpacked,
+) -> Result<(), BchError> {
+    use crate::util::errno::Errno;
+    let fs = t.fs();
+    let now = fs.current_time();
+
+    if dir.subvol != tmp_inum.subvol {
+        return Err(Errno::EXDEV.into());
+    }
+
+    let snapshot = subvolume::is_ro_trans(t, dir.subvol)?;
+
+    let mut dir_iter = BtreeIter::uninit(t.trans());
+    let mut tmp_iter = BtreeIter::uninit(t.trans());
+    let mut dirent_iter = BtreeIter::uninit(t.trans());
+    let mut victim_iter = BtreeIter::uninit(t.trans());
+
+    inode::peek_snapshot_into(t, &mut tmp_iter, tmp_inum, snapshot, BtreeIterFlags::INTENT, tmp_u)?;
+    if !tmp_u.bi_mode.is_reg() || !tmp_u.flag(InodeFlags::unlinked) || tmp_u.bi_nlink != 0 {
+        return Err(Errno::EINVAL.into());
+    }
+
+    inode::peek_snapshot_into(t, &mut dir_iter, dir, snapshot, BtreeIterFlags::INTENT, dir_u)?;
+    if !dir_u.is_dir() {
+        return Err(Errno::ENOTDIR.into());
+    }
+
+    let old_r = inode::reconcile_opts_get(fs, tmp_u);
+    if reinherit {
+        reinherit_attrs(tmp_u, dir_u);
+        opt_change.record(t, &old_r, tmp_u, snapshot)?;
+    } else if reinherit_attrs(tmp_u, dir_u) {
+        return fs.throw(Errcode::EXDEV_link_reinherit_attrs);
+    }
+
+    let dir_hash = str_hash::hash_info_init(fs, dir_u)?;
+    let existing = dirent::lookup_snapshot(t, &mut dirent_iter, dir, snapshot, &dir_hash, name,
+                                           BtreeIterFlags::INTENT).found()?;
+
+    let mut dir_offset = 0;
+    let target = DirentTarget::Inode { inum: tmp_inum.inum, d_type: tmp_u.bi_mode.d_type() };
+
+    if let Some(victim_inum) = existing {
+        if !replace {
+            return Err(Errno::EEXIST.into());
+        }
+        if victim_inum.subvol != dir.subvol {
+            return Err(Errno::EISDIR.into());
+        }
+        if victim_inum.inum == tmp_inum.inum {
+            return Err(Errno::EINVAL.into());
+        }
+
+        inode::peek_snapshot_into(t, &mut victim_iter, victim_inum, snapshot,
+                                  BtreeIterFlags::INTENT, victim_u_out)?;
+        if victim_u_out.is_dir() || victim_u_out.bi_subvol != 0 {
+            return Err(Errno::EISDIR.into());
+        }
+
+        inode::nlink_dec(t, victim_u_out);
+        let dpos = dirent_iter.pos();
+        if victim_u_out.bi_dir == dpos.inode && victim_u_out.bi_dir_offset == dpos.offset {
+            victim_u_out.clear_backpointer();
+        }
+        victim_u_out.bi_ctime = now;
+        victim_u_out.bi_version = victim_u_out.bi_version.wrapping_add(1);
+
+        dirent::create_snapshot(t, dir.subvol, snapshot, dir_u, name, target, &mut dir_offset,
+                                str_hash::SetFlags::MUST_REPLACE, UpdateTriggerFlags::empty())?;
+        inode::write(t, &mut victim_iter, victim_u_out)?;
+        *victim_inum_out = Some(victim_inum);
+    } else {
+        dirent::create_snapshot(t, dir.subvol, snapshot, dir_u, name, target, &mut dir_offset,
+                                str_hash::SetFlags::MUST_CREATE, UpdateTriggerFlags::empty())?;
+        *victim_inum_out = None;
+    }
+
+    inode::nlink_inc(t, tmp_u)?;
+    tmp_u.bi_dir        = dir.inum;
+    tmp_u.bi_dir_offset = dir_offset;
+    tmp_u.bi_ctime      = now;
+    tmp_u.bi_version    = tmp_u.bi_version.wrapping_add(1);
+
+    dir_u.bi_mtime      = now;
+    dir_u.bi_ctime      = now;
+    dir_u.bi_version    = dir_u.bi_version.wrapping_add(1);
+
+    inode::write(t, &mut dir_iter, dir_u)?;
+    inode::write(t, &mut tmp_iter, tmp_u)
 }
 
 /// The VFS asked to unlink @wanted as @name, and @name names @got: the
@@ -397,7 +510,9 @@ pub fn unlink_trans(
 
     dir_u.bi_mtime   = now;
     dir_u.bi_ctime   = now;
+    dir_u.bi_version = dir_u.bi_version.wrapping_add(1);
     inode_u.bi_ctime = now;
+    inode_u.bi_version = inode_u.bi_version.wrapping_add(1);
     inode::nlink_add(t, dir_u, -(inode_u.is_subdir_for_nlink() as i32))?;
 
     str_hash::delete_at::<Dirents>(t, &dir_hash, &mut dirent_iter,
@@ -586,16 +701,20 @@ pub fn rename_trans(
 
     src_dir_u.bi_mtime = now;
     src_dir_u.bi_ctime = now;
+    src_dir_u.bi_version = src_dir_u.bi_version.wrapping_add(1);
 
     if src_dir.inum != dst_dir.inum {
         dst_dir_u!().bi_mtime = now;
         dst_dir_u!().bi_ctime = now;
+        dst_dir_u!().bi_version = dst_dir_u!().bi_version.wrapping_add(1);
     }
 
     src_inode_u.bi_ctime = now;
+    src_inode_u.bi_version = src_inode_u.bi_version.wrapping_add(1);
 
     if dst_inum.inum != 0 {
         dst_inode_u.bi_ctime = now;
+        dst_inode_u.bi_version = dst_inode_u.bi_version.wrapping_add(1);
     }
 
     inode::write(t, &mut src_dir_iter, src_dir_u)?;

@@ -267,6 +267,12 @@ pub struct Opts {
           hint = "(target)")]
     pub background_target: TargetEncoded,
 
+    /// Minimum file size (bytes) eligible for background_target migration (0 = disabled)
+    #[opt(flags = fs | mount | runtime | human_readable,
+          default = 0,
+          hint = "size")]
+    pub background_min_size: u64,
+
     /// Device or label to promote data to on read
     #[opt(flags =fs | inode | io | reconcile | format | mount_old | runtime, inode = 5, reconcile = 5,
           sb = Sb::promote_target,

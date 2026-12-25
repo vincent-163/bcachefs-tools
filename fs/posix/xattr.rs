@@ -317,6 +317,7 @@ pub fn set_trans(
     // that an inode update also happens - to ensure that if a key exists in
     // one of those btrees with a given snapshot ID an inode is also present
     inode.bi_ctime = fs.current_time();
+    inode.bi_version = inode.bi_version.wrapping_add(1);
     inode::write(t, &mut inode_iter, inode)?;
 
     let hash_info = str_hash::hash_info_init(fs, inode)?;

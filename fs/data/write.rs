@@ -1483,7 +1483,11 @@ fn write_data_inline(fs: &Fs, op: &WriteArgs, st: &mut WriteState, keys: &mut Wr
 
     let sectors = data.len() >> 9;
     let p = Bpos { offset: st.pos.offset + u64::from(sectors), ..st.pos };
-    let k = Bkey { type_: ty.0 as u8, p, size: sectors, bversion: op.version, ..Bkey::new() };
+    let mut bversion = op.version;
+    if bversion == Bversion::default() {
+        bversion.lo = (fs.key_version.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1) as u64;
+    }
+    let k = Bkey { type_: ty.0 as u8, p, size: sectors, bversion, ..Bkey::new() };
 
     let len = data_len as usize;
     // the data starts past the type's head, its shortest value

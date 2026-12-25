@@ -13,21 +13,30 @@ use crate::btree::bkey::prelude::*;
 use crate::btree::bkey::{self, BkeySC};
 use crate::btree::iter::{BtreeIter, BtreeIterFlags, BtreeTrans, CommitFlags, TransAttempt, UpdateTriggerFlags};
 use crate::os::kernel::FSLABEL_MAX;
-use crate::bcachefs_ioctl::{IoctlGetDamage, IoctlReaddirFlags, IoctlSnapshotNode,
-    IoctlSnapshotNodeV2, IoctlSnapshotTreeQuery, IoctlSnapshotTreeQueryV2,
-    IoctlSubvolReaddir, IoctlSubvolToPath, IoctlUnpoison, ReaddirFlags, IoctlReaddirEntryHead,
-    IoctlSubvolDirentHead};
+use crate::bcachefs_ioctl::{IoctlExtentDiff, IoctlExtentDiffRange, IoctlGetDamage,
+    IoctlReaddirFlags, IoctlSnapshotNode, IoctlSnapshotNodeV2, IoctlSnapshotTreeQuery,
+    IoctlSnapshotTreeQueryV2, IoctlSubvolDiff, IoctlSubvolDiffEntryHead, IoctlSubvolReaddir,
+    IoctlSubvolToPath, IoctlUnpoison, ExtentDiffFlags, ReaddirFlags, SubvolDiffFlags,
+    IoctlReaddirEntryHead, IoctlSubvolDirentHead,
+    SUBVOL_DIFF_CHANGE_CREATED, SUBVOL_DIFF_CHANGE_DELETED, SUBVOL_DIFF_CHANGE_META_CHANGED,
+    SUBVOL_DIFF_CHANGE_MODIFIED, SUBVOL_DIFF_CHANGE_RENAMED,
+    EXTENT_DIFF_KIND_DATA, EXTENT_DIFF_KIND_DELALLOC, EXTENT_DIFF_KIND_HOLE,
+    EXTENT_DIFF_KIND_INLINE};
 use crate::data::extents_format::{ExtentFlagsEntry, ExtentFlags};
+use crate::data::inline_data::Inline;
 use crate::data::reconcile::trigger::SetNeedsReconcileCtx;
 use crate::data::reflink_format::ReflinkP;
 use crate::opts::IoOpts;
 use crate::posix::dirent_format::DType;
+use crate::posix::inode::{self, InodeUnpacked, Inodes};
+use crate::posix::inode_format::InodeFlags;
 use crate::snapshots::format::{SnapshotState, SnapshotTree, Subvolume, SubvolumeState};
 use crate::snapshots::subvolume::SubvolInum;
 use crate::data::ptrs::{BkeyVPtrs, PtrsMut};
 use crate::data::reconcile::needs_reconcile::update_reconcile_opts;
 use crate::posix::dirent::{self, Dirent};
-use crate::errcode::{Errcode, BchError};
+use crate::errcode::{Errcode, BchError, Found};
+use crate::util::errno::Errno;
 use crate::fs::Fs;
 use crate::init::damage;
 use crate::posix::inode_opts::get_io_opts;
@@ -760,4 +769,641 @@ pub fn unpoison(fs: &Fs, inum: SubvolInum, owner: impl FnOnce() -> bool, arg: Io
         }
         t.commit(Some(&res), CommitFlags::NO_ENOSPC)
     })
+}
+
+/*
+ * BCHFS_IOC_SUBVOL_DIFF and BCHFS_IOC_EXTENT_DIFF:
+ * Non-privileged incremental change enumeration for sync engines (zero on-disk
+ * format changes).
+ */
+
+fn inode_mtime_ns(fs: &Fs, bi: &InodeUnpacked) -> i64 {
+    let ts = fs.time_to_timespec(bi.bi_mtime as i64);
+    (ts.tv_sec as i64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as i64)
+}
+
+fn verify_old_snapshot<A>(
+    t: &TransAttempt<'_, '_>,
+    cur_snap: u32,
+    old_subvol: u32,
+    check_access: &mut A,
+) -> Result<(u32, u64), BchError>
+where
+    A: FnMut(&TransAttempt<'_, '_>, SubvolInum) -> Result<(), BchError>,
+{
+    let fs = t.fs();
+    let Some(old_sv) = subvolume::find_live(t, old_subvol).found()? else {
+        return Err(Errno::ENOENT.into());
+    };
+    let old_snap = old_sv.snapshot();
+    if fs.snapshots.tree(cur_snap) != fs.snapshots.tree(old_snap) {
+        return Err(Errno::EINVAL.into());
+    }
+    let old_root = SubvolInum { subvol: old_subvol, inum: old_sv.inode.get() };
+    check_access(t, old_root)?;
+    Ok((old_snap, old_sv.inode.get()))
+}
+
+enum SubvolDiffStep {
+    Done,
+    Yield(u64),
+    Found {
+        inum:    u64,
+        cur_bi:  Option<InodeUnpacked>,
+        old_bi:  Option<InodeUnpacked>,
+    },
+}
+
+/// BCHFS_IOC_SUBVOL_DIFF: enumerate modified / created / deleted / renamed
+/// entries under @dir since @since_journal_seq and/or relative to
+/// @old_snapshot_subvol.
+///
+/// @visible resolves an entry's relative path from @root_dir if the caller may
+/// traverse to it (@opened = true when @root_dir is the opened dirfd).
+pub fn subvol_diff<V, A>(
+    fs: &Fs,
+    dir: SubvolInum,
+    is_dir: bool,
+    mut visible: V,
+    mut check_old_access: A,
+    user: UserArg<IoctlSubvolDiff>,
+) -> Result<(), BchError>
+where
+    V: FnMut(&TransAttempt<'_, '_>, SubvolInum, SubvolInum, bool, &mut Printbuf)
+        -> Result<Option<DType>, BchError>,
+    A: FnMut(&TransAttempt<'_, '_>, SubvolInum) -> Result<(), BchError>,
+{
+    type Q = IoctlSubvolDiff;
+    if !is_dir {
+        return Err(Errno::ENOTDIR.into());
+    }
+
+    let arg = user.read()?;
+    let Some(flags) = arg.flags.known().filter(|_| arg.used == 0 && (arg.buf != 0 || arg.buf_size == 0)) else {
+        return Err(Errno::EINVAL.into());
+    };
+
+    let raw_seq = fs.journal_cur_seq();
+    let flushed_seq = fs.journal.lock.flushed_seq_ondisk.get();
+    let cur_journal_seq = if flushed_seq >= raw_seq {
+        raw_seq
+    } else {
+        raw_seq.saturating_sub(1)
+    };
+    let trans = btree_trans!(fs);
+    let (cur_snap, old_snap) = trans.lockrestart_do(|t| {
+        let cur_snap = subvolume::lookup_live(t, dir.subvol)?.snapshot();
+        let old_snap = if arg.old_snapshot_subvol != 0 {
+            let (s, _) = verify_old_snapshot(t, cur_snap, arg.old_snapshot_subvol, &mut check_old_access)?;
+            Some(s)
+        } else {
+            None
+        };
+        Ok((cur_snap, old_snap))
+    })?;
+
+    let old_dir = SubvolInum { subvol: arg.old_snapshot_subvol, inum: dir.inum };
+    let mut out = Entries::new(arg.buf, arg.buf_size);
+    let mut path = Printbuf::new();
+    let mut cursor = arg.cursor_inum;
+
+    const BATCH_INODES: usize = 4096;
+
+    'outer: loop {
+        let step = trans.lockrestart_do(|t| -> Result<SubvolDiffStep, BchError> {
+            let mut iter = BtreeIter::new(t, Btree::inodes, bkey::spos(0, cursor, 0),
+                                          BtreeIterFlags::PREFETCH | BtreeIterFlags::ALL_SNAPSHOTS);
+            let mut cur_inum: Option<u64> = None;
+            // (snapshot_id, unpacked_if_inode)
+            let mut cur_vis: Option<(u32, Option<InodeUnpacked>)> = None;
+            let mut old_vis: Option<(u32, Option<InodeUnpacked>)> = None;
+            let mut inodes_seen: usize = 0;
+
+            let finish_inum = |inum: u64,
+                               cur_vis: Option<(u32, Option<InodeUnpacked>)>,
+                               old_vis: Option<(u32, Option<InodeUnpacked>)>| -> Option<SubvolDiffStep> {
+                match old_snap {
+                    None => {
+                        let (_, Some(bi)) = cur_vis? else { return None };
+                        if bi.flag(InodeFlags::unlinked) {
+                            return None;
+                        }
+                        if arg.since_journal_seq != 0 && bi.bi_journal_seq <= arg.since_journal_seq {
+                            return None;
+                        }
+                        if flags.contains(SubvolDiffFlags::REGULAR_ONLY) && !bi.bi_mode.is_reg() {
+                            return None;
+                        }
+                        Some(SubvolDiffStep::Found { inum, cur_bi: Some(bi), old_bi: None })
+                    }
+                    Some(_) => {
+                        // Fast skip: both snapshots resolve to the exact same key!
+                        if cur_vis.as_ref().map(|x| x.0) == old_vis.as_ref().map(|x| x.0) {
+                            return None;
+                        }
+                        let cur_bi = cur_vis.and_then(|(_, bi)| bi).filter(|bi| !bi.flag(InodeFlags::unlinked));
+                        let old_bi = old_vis.and_then(|(_, bi)| bi).filter(|bi| !bi.flag(InodeFlags::unlinked));
+                        if cur_bi.is_none() && old_bi.is_none() {
+                            return None;
+                        }
+                        Some(SubvolDiffStep::Found { inum, cur_bi, old_bi })
+                    }
+                }
+            };
+
+            let mut result = SubvolDiffStep::Done;
+            iter.for_each_norestart(t, |_, k| {
+                let inum = k.k.p.offset;
+                if let Some(prev) = cur_inum {
+                    if inum != prev {
+                        if let Some(found) = finish_inum(prev, cur_vis.take(), old_vis.take()) {
+                            result = found;
+                            return Ok(ControlFlow::Break(()));
+                        }
+                        inodes_seen += 1;
+                        if inodes_seen >= BATCH_INODES {
+                            result = SubvolDiffStep::Yield(inum);
+                            return Ok(ControlFlow::Break(()));
+                        }
+                        cur_inum = Some(inum);
+                    }
+                } else {
+                    cur_inum = Some(inum);
+                }
+
+                let snap = k.k.p.snapshot;
+                let need_cur = cur_vis.is_none() && snapshot::is_ancestor(t, cur_snap, snap);
+                let need_old = old_snap.is_some_and(|os| old_vis.is_none() && snapshot::is_ancestor(t, os, snap));
+
+                if need_cur || need_old {
+                    // Only unpack when snapshots actually diverge or in journal_seq mode!
+                    let unpacked = if need_cur && need_old {
+                        // Exact same snapshot key is visible in both: skip unpack completely!
+                        None
+                    } else if let Some(ik) = k.arm::<Inodes>() {
+                        Some(inode::unpack(fs, ik))
+                    } else {
+                        None
+                    };
+                    if need_cur {
+                        cur_vis = Some((snap, unpacked));
+                    }
+                    if need_old {
+                        old_vis = Some((snap, unpacked));
+                    }
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+
+            if matches!(result, SubvolDiffStep::Done) {
+                if let Some(prev) = cur_inum {
+                    if let Some(found) = finish_inum(prev, cur_vis.take(), old_vis.take()) {
+                        result = found;
+                    }
+                }
+            }
+            Ok(result)
+        })?;
+
+        match step {
+            SubvolDiffStep::Done => break 'outer,
+            SubvolDiffStep::Yield(next_inum) => {
+                cursor = next_inum;
+                continue 'outer;
+            }
+            SubvolDiffStep::Found { inum, cur_bi, old_bi } => {
+                let mut emitted_full = false;
+                trans.lockrestart_do(|t| -> Result<(), BchError> {
+                    path.reset();
+                    let emit_entry = |t: &TransAttempt<'_, '_>,
+                                      out: &mut Entries,
+                                      path_bytes: &[u8],
+                                      change_mask: u32,
+                                      bi: &InodeUnpacked,
+                                      d_type: DType| -> Result<bool, BchError> {
+                        let mtime_ns = inode_mtime_ns(fs, bi);
+                        out.emit(t, path_bytes, |reclen| IoctlSubvolDiffEntryHead {
+                            reclen,
+                            change_mask,
+                            inum,
+                            bi_journal_seq: bi.bi_journal_seq,
+                            bi_version:     bi.bi_version,
+                            bi_size:        bi.bi_size,
+                            bi_mtime_ns:    mtime_ns,
+                            bi_mode:        u32::from(bi.bi_mode.0),
+                            d_type:         d_type.0,
+                            ..Default::default()
+                        })
+                    };
+
+                    match (old_snap, cur_bi, old_bi) {
+                        (None, Some(bi), _) => {
+                            if let Some(dt) = visible(t, SubvolInum { subvol: dir.subvol, inum }, dir, true, &mut path)? {
+                                if !emit_entry(t, &mut out, path.as_bytes(), SUBVOL_DIFF_CHANGE_MODIFIED, &bi, dt)? {
+                                    emitted_full = true;
+                                }
+                            }
+                        }
+                        (Some(_), Some(c), None) => {
+                            if (arg.since_journal_seq == 0 || c.bi_journal_seq > arg.since_journal_seq) &&
+                               (!flags.contains(SubvolDiffFlags::REGULAR_ONLY) || c.bi_mode.is_reg())
+                            {
+                                if let Some(dt) = visible(t, SubvolInum { subvol: dir.subvol, inum }, dir, true, &mut path)? {
+                                    if !emit_entry(t, &mut out, path.as_bytes(), SUBVOL_DIFF_CHANGE_CREATED, &c, dt)? {
+                                        emitted_full = true;
+                                    }
+                                }
+                            }
+                        }
+                        (Some(_), None, Some(o)) => {
+                            if flags.contains(SubvolDiffFlags::INCLUDE_DELETED) &&
+                               (!flags.contains(SubvolDiffFlags::REGULAR_ONLY) || o.bi_mode.is_reg())
+                            {
+                                if let Some(dt) = visible(t, SubvolInum { subvol: arg.old_snapshot_subvol, inum }, old_dir, false, &mut path)? {
+                                    if !emit_entry(t, &mut out, path.as_bytes(), SUBVOL_DIFF_CHANGE_DELETED, &o, dt)? {
+                                        emitted_full = true;
+                                    }
+                                }
+                            }
+                        }
+                        (Some(_), Some(c), Some(o)) => {
+                            if let Some(dt) = visible(t, SubvolInum { subvol: dir.subvol, inum }, dir, true, &mut path)? {
+                                if (arg.since_journal_seq == 0 || c.bi_journal_seq > arg.since_journal_seq) &&
+                                   (!flags.contains(SubvolDiffFlags::REGULAR_ONLY) || c.bi_mode.is_reg())
+                                {
+                                    let mut mask = 0u32;
+                                    if c.bi_dir != o.bi_dir || c.bi_dir_offset != o.bi_dir_offset {
+                                        let mut old_path = Printbuf::new();
+                                        if visible(t, SubvolInum { subvol: arg.old_snapshot_subvol, inum }, old_dir, false, &mut old_path)?.is_some() {
+                                            mask |= SUBVOL_DIFF_CHANGE_RENAMED;
+                                        } else {
+                                            mask |= SUBVOL_DIFF_CHANGE_CREATED;
+                                        }
+                                    }
+                                    if c.bi_size != o.bi_size || c.bi_sectors != o.bi_sectors ||
+                                       c.bi_mtime != o.bi_mtime || c.bi_version != o.bi_version {
+                                        mask |= SUBVOL_DIFF_CHANGE_MODIFIED;
+                                    }
+                                    if c.bi_mode != o.bi_mode || c.bi_uid != o.bi_uid ||
+                                       c.bi_gid != o.bi_gid || c.bi_ctime != o.bi_ctime ||
+                                       c.flags() != o.flags() {
+                                        mask |= SUBVOL_DIFF_CHANGE_META_CHANGED;
+                                    }
+                                    if mask == 0 {
+                                        mask = SUBVOL_DIFF_CHANGE_META_CHANGED;
+                                    }
+                                    if !emit_entry(t, &mut out, path.as_bytes(), mask, &c, dt)? {
+                                        emitted_full = true;
+                                    }
+                                }
+                            } else if flags.contains(SubvolDiffFlags::INCLUDE_DELETED) &&
+                                      (c.bi_dir != o.bi_dir || c.bi_dir_offset != o.bi_dir_offset) &&
+                                      (!flags.contains(SubvolDiffFlags::REGULAR_ONLY) || o.bi_mode.is_reg())
+                            {
+                                path.reset();
+                                if let Some(dt) = visible(t, SubvolInum { subvol: arg.old_snapshot_subvol, inum }, old_dir, false, &mut path)? {
+                                    if !emit_entry(t, &mut out, path.as_bytes(), SUBVOL_DIFF_CHANGE_DELETED, &o, dt)? {
+                                        emitted_full = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+
+                if emitted_full {
+                    cursor = inum;
+                    break 'outer;
+                }
+                if inum == u64::MAX {
+                    cursor = u64::MAX;
+                    break 'outer;
+                }
+                cursor = inum + 1;
+            }
+        }
+    }
+
+    out.check_room()?;
+    user.write_at(offset_of!(Q, cursor_inum), &cursor)?;
+    user.write_at(offset_of!(Q, cur_journal_seq), &cur_journal_seq)?;
+    Ok(user.write_at(offset_of!(Q, used), &out.used)?)
+}
+
+/// Output writer for fixed-size IoctlExtentDiffRange elements, with optional
+/// coalescing of contiguous ranges of identical kind.
+struct ExtentRanges {
+    buf:      u64,
+    size:     u32,
+    used:     u32,
+    full:     bool,
+    coalesce: bool,
+    pending:  Option<IoctlExtentDiffRange>,
+}
+
+impl ExtentRanges {
+    fn new(buf: u64, size: u32, coalesce: bool) -> Self {
+        Self { buf, size, used: 0, full: false, coalesce, pending: None }
+    }
+
+    fn write_one(&mut self, r: &IoctlExtentDiffRange) -> Result<bool, BchError> {
+        let elem = size_of::<IoctlExtentDiffRange>();
+        if self.used as usize + elem > self.size as usize {
+            self.full = true;
+            return Ok(false);
+        }
+        let at = UserPtr::from_addr((self.buf as usize).wrapping_add(self.used as usize));
+        UserSlice::new(at, elem).writer().write_slice(plain_bytes(r))?;
+        self.used += elem as u32;
+        Ok(true)
+    }
+
+    /// Push a range (must be called with btree transaction unlocked).
+    /// Returns Ok(false) if buffer is full (the range was NOT consumed).
+    fn push(&mut self, r: IoctlExtentDiffRange) -> Result<bool, BchError> {
+        if self.coalesce {
+            if let Some(ref mut p) = self.pending {
+                if p.kind == r.kind && p.offset.checked_add(p.len) == Some(r.offset) {
+                    p.len = p.len.saturating_add(r.len);
+                    if (r.bversion_hi, r.bversion_lo) > (p.bversion_hi, p.bversion_lo) {
+                        p.bversion_hi = r.bversion_hi;
+                        p.bversion_lo = r.bversion_lo;
+                    }
+                    p.csum_type = 0;
+                    p.csum_lo = 0;
+                    p.csum_hi = 0;
+                    return Ok(true);
+                }
+                let to_write = *p;
+                if !self.write_one(&to_write)? {
+                    return Ok(false);
+                }
+            }
+            self.pending = Some(r);
+            return Ok(true);
+        }
+        self.write_one(&r)
+    }
+
+    fn flush(&mut self) -> Result<bool, BchError> {
+        if let Some(p) = self.pending {
+            if !self.write_one(&p)? {
+                return Ok(false);
+            }
+            self.pending = None;
+        }
+        Ok(true)
+    }
+
+    fn check_room(&self) -> Result<(), BchError> {
+        if self.full && self.used == 0 {
+            Err(Errno::ERANGE.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn extent_range_from_key(
+    fs: &Fs,
+    k: BkeySC<'_>,
+    seg_start: u64,
+    seg_end: u64,
+    include_csum: bool,
+) -> IoctlExtentDiffRange {
+    let kind = if k.is::<Inline>() {
+        EXTENT_DIFF_KIND_INLINE
+    } else {
+        EXTENT_DIFF_KIND_DATA
+    };
+    let (mut csum_type, mut csum_lo, mut csum_hi) = (0u8, 0u64, 0u64);
+    if include_csum {
+        if let Some(p) = k.arm::<PtrsMut>() {
+            if let Some(d) = p.ptrs_decoded(fs).next() {
+                csum_type = d.p.crc.csum_type.get().0 as u8;
+                csum_lo = d.p.crc.csum.lo.get();
+                csum_hi = d.p.crc.csum.hi.get();
+            }
+        }
+    }
+    IoctlExtentDiffRange {
+        offset:      seg_start << 9,
+        len:         (seg_end - seg_start) << 9,
+        bversion_lo: k.k.bversion.lo,
+        bversion_hi: k.k.bversion.hi,
+        kind,
+        csum_type,
+        pad:         0,
+        csum_lo,
+        csum_hi,
+    }
+}
+
+/// BCHFS_IOC_EXTENT_DIFF: return changed byte ranges of regular file @inum
+/// relative to @old_snapshot_subvol or @since_bversion.
+pub fn extent_diff<D, A>(
+    fs: &Fs,
+    inum: SubvolInum,
+    mut pagecache_dirty: D,
+    mut check_old_access: A,
+    user: UserArg<IoctlExtentDiff>,
+) -> Result<(), BchError>
+where
+    D: FnMut(&TransAttempt<'_, '_>, u64, u64) -> Result<Range<u64>, BchError>,
+    A: FnMut(&TransAttempt<'_, '_>, SubvolInum) -> Result<(), BchError>,
+{
+    type Q = IoctlExtentDiff;
+    let arg = user.read()?;
+    let Some(flags) = arg.flags.known().filter(|_| {
+        arg.used == 0 && arg.start_offset <= arg.end_offset && (arg.buf != 0 || arg.buf_size == 0)
+    }) else {
+        return Err(Errno::EINVAL.into());
+    };
+
+    let cur_bversion_lo = fs.key_version.load(core::sync::atomic::Ordering::Relaxed).max(0) as u64;
+    let cur_bversion_hi = 0u32;
+
+    let trans = btree_trans!(fs);
+    let (cur_snap, old_snap) = trans.lockrestart_do(|t| {
+        let cur_snap = subvolume::lookup_live(t, inum.subvol)?.snapshot();
+        let old_snap = if arg.old_snapshot_subvol != 0 {
+            let (s, _) = verify_old_snapshot(t, cur_snap, arg.old_snapshot_subvol, &mut check_old_access)?;
+            Some(s)
+        } else {
+            None
+        };
+        Ok((cur_snap, old_snap))
+    })?;
+
+    let mut cur_sec = arg.start_offset >> 9;
+    let end_sec = if arg.end_offset == u64::MAX {
+        u64::MAX
+    } else {
+        arg.end_offset.div_ceil(512)
+    };
+
+    let include_csum = flags.contains(ExtentDiffFlags::INCLUDE_CSUM);
+    let check_dirty = !flags.contains(ExtentDiffFlags::SYNC);
+    let mut out = ExtentRanges::new(arg.buf, arg.buf_size, flags.contains(ExtentDiffFlags::COALESCE));
+    let since_ver = (arg.since_bversion_hi, arg.since_bversion_lo);
+
+    while cur_sec < end_sec {
+        let next: Option<(u64, Option<IoctlExtentDiffRange>)> = trans.lockrestart_do(|t| {
+            let mut iter_cur = BtreeIter::new(t, Btree::extents,
+                                              bkey::spos(inum.inum, cur_sec, cur_snap),
+                                              BtreeIterFlags::TRIM);
+            let k_cur = iter_cur.peek_max(t, bkey::pos(inum.inum, end_sec))?;
+
+            if let Some(old_s) = old_snap {
+                let mut iter_old = BtreeIter::new(t, Btree::extents,
+                                                  bkey::spos(inum.inum, cur_sec, old_s),
+                                                  BtreeIterFlags::TRIM);
+                let k_old = iter_old.peek_max(t, bkey::pos(inum.inum, end_sec))?;
+
+                let btree_next = match (k_cur, k_old) {
+                    (Some(c), Some(o)) => c.k.start_offset().min(o.k.start_offset()).max(cur_sec),
+                    (Some(c), None)    => c.k.start_offset().max(cur_sec),
+                    (None, Some(o))    => o.k.start_offset().max(cur_sec),
+                    (None, None)       => end_sec,
+                };
+
+                if check_dirty {
+                    let dirty_limit = btree_next.min(end_sec);
+                    if cur_sec < dirty_limit {
+                        let d = pagecache_dirty(t, cur_sec, dirty_limit)?;
+                        if !d.is_empty() {
+                            return Ok(Some((d.end, Some(IoctlExtentDiffRange {
+                                offset: d.start << 9,
+                                len:    (d.end - d.start) << 9,
+                                kind:   EXTENT_DIFF_KIND_DELALLOC,
+                                ..Default::default()
+                            }))));
+                        }
+                    }
+                }
+
+                if k_cur.is_none() && k_old.is_none() {
+                    return Ok(None);
+                }
+
+                let seg_start = btree_next;
+                let c_here = k_cur.filter(|k| k.k.start_offset() <= seg_start);
+                let o_here = k_old.filter(|k| k.k.start_offset() <= seg_start);
+
+                let mut seg_end = end_sec;
+                if let Some(c) = c_here {
+                    seg_end = seg_end.min(c.k.p.offset);
+                } else if let Some(c) = k_cur {
+                    seg_end = seg_end.min(c.k.start_offset());
+                }
+                if let Some(o) = o_here {
+                    seg_end = seg_end.min(o.k.p.offset);
+                } else if let Some(o) = k_old {
+                    seg_end = seg_end.min(o.k.start_offset());
+                }
+
+                if check_dirty && seg_start < seg_end {
+                    let d = pagecache_dirty(t, seg_start, seg_end)?;
+                    if !d.is_empty() && d.start == seg_start {
+                        return Ok(Some((d.end, Some(IoctlExtentDiffRange {
+                            offset: d.start << 9,
+                            len:    (d.end - d.start) << 9,
+                            kind:   EXTENT_DIFF_KIND_DELALLOC,
+                            ..Default::default()
+                        }))));
+                    } else if !d.is_empty() {
+                        seg_end = seg_end.min(d.start);
+                    }
+                }
+
+                let range = match (c_here, o_here) {
+                    (Some(c), Some(o)) if c.k.p.snapshot == o.k.p.snapshot => None,
+                    (Some(c), _) => Some(extent_range_from_key(fs, c, seg_start, seg_end, include_csum)),
+                    (None, Some(_)) => Some(IoctlExtentDiffRange {
+                        offset: seg_start << 9,
+                        len:    (seg_end - seg_start) << 9,
+                        kind:   EXTENT_DIFF_KIND_HOLE,
+                        ..Default::default()
+                    }),
+                    (None, None) => None,
+                };
+                Ok(Some((seg_end, range)))
+            } else {
+                // since_bversion mode
+                let btree_next = k_cur.map_or(end_sec, |c| c.k.start_offset().max(cur_sec));
+                if check_dirty && cur_sec < btree_next {
+                    let d = pagecache_dirty(t, cur_sec, btree_next)?;
+                    if !d.is_empty() {
+                        return Ok(Some((d.end, Some(IoctlExtentDiffRange {
+                            offset: d.start << 9,
+                            len:    (d.end - d.start) << 9,
+                            kind:   EXTENT_DIFF_KIND_DELALLOC,
+                            ..Default::default()
+                        }))));
+                    }
+                }
+
+                let Some(c) = k_cur else {
+                    return Ok(None);
+                };
+
+                let seg_start = c.k.start_offset().max(cur_sec);
+                let mut seg_end = c.k.p.offset.min(end_sec);
+
+                if check_dirty && seg_start < seg_end {
+                    let d = pagecache_dirty(t, seg_start, seg_end)?;
+                    if !d.is_empty() && d.start == seg_start {
+                        return Ok(Some((d.end, Some(IoctlExtentDiffRange {
+                            offset: d.start << 9,
+                            len:    (d.end - d.start) << 9,
+                            kind:   EXTENT_DIFF_KIND_DELALLOC,
+                            ..Default::default()
+                        }))));
+                    } else if !d.is_empty() {
+                        seg_end = seg_end.min(d.start);
+                    }
+                }
+
+                let ver = (c.k.bversion.hi, c.k.bversion.lo);
+                let matched = since_ver == (0, 0) || ver > since_ver;
+                let range = matched.then(|| extent_range_from_key(fs, c, seg_start, seg_end, include_csum));
+                Ok(Some((seg_end, range)))
+            }
+        })?;
+
+        let Some((next_sec, maybe_range)) = next else {
+            cur_sec = end_sec;
+            break;
+        };
+
+        if let Some(r) = maybe_range {
+            trans.unlock();
+            if !out.push(r)? {
+                // Buffer full before pushing r; leave cur_sec at r.offset >> 9
+                cur_sec = r.offset >> 9;
+                break;
+            }
+        }
+        cur_sec = next_sec;
+    }
+
+    trans.unlock();
+    if !out.flush()? {
+        if let Some(p) = out.pending {
+            cur_sec = p.offset >> 9;
+        }
+    }
+    out.check_room()?;
+
+    let out_offset = if cur_sec == u64::MAX || cur_sec >= end_sec {
+        arg.end_offset
+    } else {
+        cur_sec << 9
+    };
+    user.write_at(offset_of!(Q, cur_bversion_hi), &cur_bversion_hi)?;
+    user.write_at(offset_of!(Q, cur_bversion_lo), &cur_bversion_lo)?;
+    user.write_at(offset_of!(Q, start_offset), &out_offset)?;
+    Ok(user.write_at(offset_of!(Q, used), &out.used)?)
 }
