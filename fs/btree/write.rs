@@ -266,10 +266,12 @@ async fn write_task<'h>(wbio: Pin<&'h mut Bio>, fs: &'h BackRef<Fs>, b: BackRef<
         (None, IoFailures::default(), crate::util::alloc::Vec::new())
     };
 
-    let q: &Queue = &fs.btree.write_complete_wq;
-    match shard_cpu {
-        Some(cpu) => requeue_on_cpu(q, cpu.into()).await,
-        None      => requeue(q).await,
+    if first.is_some() {
+        let q: &Queue = &fs.btree.write_complete_wq;
+        match shard_cpu {
+            Some(cpu) => requeue_on_cpu(q, cpu.into()).await,
+            None      => requeue(q).await,
+        }
     }
 
     let trans = btree_trans!(fs);
@@ -456,9 +458,14 @@ fn submit_write(fs: &Fs, b: LockedNode<'_, BtreeNode>, old: BtreeNodeFlags, ty: 
 
     // Zoned SWR btree nodes cannot receive incremental in-place bset appends
     // once their initial 256 KiB slot has been written (`b.written != 0`).
-    // Delegate to an asynchronous CoW full-node rewrite on `write_complete_wq`
+    // Delegate to an asynchronous CoW full-node rewrite on `write_buffer_shard_wq`
     // (outside btree locks) that compacts all live keys into a fresh SWR slot.
+    // Note: `new_bset_wanted()` suppresses `seal_pending_write()` on SWR nodes so
+    // `nr_written_bsets` remains <= 1 (`!b.bset_written(1)`) and clearing
+    // `just_written` here cannot strand a second written bset.
     if b.written.get() != 0 && fs.btree_key_has_swr_ptr(BkeySC::from(b.key())) {
+        debug_assert!(!old.prev_write_pending());
+        debug_assert!(!b.bset_written(1));
         if old.prev_write_pending() {
             drop(fs.btree.interior_updates.take_pending_write(&b));
         }

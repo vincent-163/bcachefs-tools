@@ -650,7 +650,7 @@ impl BtreeNode {
     /// rewritten, and nothing more joins the write.
     pub fn insert_fits(&self, contents: &NodeContents, fs: &Fs, u64s: usize) -> bool {
         !self.flags.need_rewrite(Relaxed) &&
-            !(self.new_bset_wanted() && self.want_new_bset(contents, fs).is_none()) &&
+            !(self.new_bset_wanted(contents, fs) && self.want_new_bset(contents, fs).is_none()) &&
             u64s <= self.keys_u64s_remaining(contents)
     }
 
@@ -683,10 +683,17 @@ impl BtreeNode {
             i32::from(sib_u64s) + d <= i32::from(fs.btree.foreground_merge_threshold)
     }
 
-    /* The journal's waiting on a blocked write: it goes without what comes next */
-    fn new_bset_wanted(&self) -> bool {
+    /*
+     * The journal's waiting on a blocked write: it goes without what comes next.
+     * Zoned SWR btree nodes never perform incremental in-place bset appends
+     * (their `!first` writes CoW-rewrite the entire node via `swr_rewrite_node`),
+     * so never seal a `pending_write` bounce that would bump `nr_written_bsets`
+     * past 1 without advancing `b.written`.
+     */
+    fn new_bset_wanted(&self, contents: &NodeContents, fs: &Fs) -> bool {
         let f = self.flags.load(Relaxed);
-        f.pin_flushed() && f.write_blocked() && !f.prev_write_pending()
+        f.pin_flushed() && f.write_blocked() && !f.prev_write_pending() &&
+            !fs.btree_key_has_swr_ptr(crate::btree::bkey::BkeySC::from(self.key(contents)))
     }
 
     /// Where a new bset would start, if one's wanted, and whether it makes the
@@ -697,7 +704,7 @@ impl BtreeNode {
             return None;
         }
 
-        let pending = self.new_bset_wanted();
+        let pending = self.new_bset_wanted(contents, fs);
         let t = contents.last_set();
         let bne = if pending { self.unwritten_end(contents, fs) } else { self.written_end() }
             .max(t.end_offset as usize);
