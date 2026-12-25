@@ -579,7 +579,10 @@ fn start_swr_rewrite(fs: &Fs, fs_ref: BackRef<Fs>, b: LockedNode<'_, BtreeNode>,
     }.expect("a node write's box: its pool waits for an element");
 
     let b = unsafe { BackRef::new(b.node()) };
-    slot.start_held(fs_ref, |fs| Spawn::Queue(&fs.btree.write_complete_wq), fs.tasks(),
+    // Run SWR CoW rewrite on an unbound workqueue separate from write_complete_wq
+    // so rewrites waiting on allocator/interior updates can never starve btree
+    // write completions that release OpenBucket / open_zones pins.
+    slot.start_held(fs_ref, |fs| Spawn::Queue(&fs.btree.write_buffer_shard_wq), fs.tasks(),
                     Start(b, None, key, 0, shard_cpu, start_time));
 }
 

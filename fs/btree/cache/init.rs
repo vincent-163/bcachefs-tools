@@ -123,6 +123,9 @@ impl PlacedDrop for FsBtreeCache {
         if fs.btree.write_complete_wq.is_made() {
             fs.btree.write_complete_wq.drain();
         }
+        if fs.btree.write_buffer_shard_wq.is_made() {
+            fs.btree.write_buffer_shard_wq.drain();
+        }
 
         /* vfree() can allocate memory: */
         {

@@ -238,6 +238,9 @@ pub fn dev_zoned_init(fs: &Fs, ca: &Dev, bdev: &BlockDevice, sb: &Sb, err: &mut 
                 f |= ZONE_FLAG_READONLY;
             }
             zone_flags[i].store(f, Relaxed);
+            if sub_buckets_per_zone > 1 && !z.zone_type.is_conventional() && !z.cond.is_empty() {
+                zone_sub[i].store(sub_buckets_per_zone, Relaxed);
+            }
         }
         Ok(())
     }).map_err(|e| {
@@ -1106,6 +1109,18 @@ pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
         for &(zone, start, cond, wp) in &actions {
             let first_b = z.zone_first_bucket(zone);
             let end_b = (first_b + u64::from(s)).min(nbuckets);
+
+            // Never reconcile/finish zones already claimed by this mount's own
+            // journal_replay / recovery writes: touching them out from under
+            // live writes causes EIO and leaks z.open_zones slots.
+            if s > 1 {
+                let cur = z.zone_sub[zone as usize].load(Acquire);
+                if (cur & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) != 0 {
+                    continue;
+                }
+            } else if (first_b..end_b).any(|b| fs.bucket_is_open(dev_idx, b)) {
+                continue;
+            }
 
             if cond.is_offline() || cond.is_readonly() {
                 if s > 1 {
