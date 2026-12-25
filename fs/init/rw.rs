@@ -50,6 +50,21 @@ impl Fs {
         self.log().verbose(message!("flushing journal and stopping allocators, journal seq {}",
                                     self.journal_cur_seq()));
 
+        // Before flushing dirty btree nodes during clean shutdown, evict any SWR
+        // open buckets from `btree_write_point` so final CoW rewrites of dirty
+        // SWR btree nodes (especially self-referential `alloc`/`backpointers`)
+        // land in conventional zones and terminate `journal_flush_all_pins()`.
+        for dev_idx in 0..self.nr_devices() {
+            let conv_b = {
+                let rcu = crate::util::rcu::read_lock();
+                self.dev_rcu(dev_idx, &rcu)
+                    .and_then(|ca| ca.zoned().map(|z| z.nr_conv_buckets()))
+            };
+            if let Some(conv_b) = conv_b {
+                self.evict_writepoints_above(dev_idx as u8, conv_b);
+            }
+        }
+
         while clean_passes < 2 {
             clean_passes += 1;
 

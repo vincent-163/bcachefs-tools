@@ -459,6 +459,9 @@ pub struct Dev {
 
     /// Zoned Block Device (HM-SMR / ZNS) runtime state, if this device is zoned.
     pub zoned: Late<DevZonedSlot, StateLock>,
+    /// Temporary upper bucket bound during online `device resize` shrink (`u64::MAX` when idle).
+    #[init(AtomicU64::new(u64::MAX))]
+    pub(crate) shrink_limit: AtomicU64,
     #[pin]
     pub(crate) zoned_close_work:
         ReffedWork<zoned_close_work, (crate::field!(io_ref_write), crate::field!(fs->writes))>,
@@ -1765,6 +1768,11 @@ impl Fs {
     }
 
     pub fn dev_resize(&self, ca: &Dev, nbuckets: u64, err: &mut Printbuf) -> Result<(), BchError> {
+        let old_nbuckets = ca.mi.get().nbuckets;
+        if nbuckets < old_nbuckets {
+            return self.dev_resize_shrink(ca, nbuckets, err);
+        }
+
         let state = self.state_lock_write();
 
         if ca.removing() {
@@ -1774,7 +1782,7 @@ impl Fs {
         let old_nbuckets = ca.mi.get().nbuckets;
 
         if nbuckets < old_nbuckets {
-            prt!(err, "Cannot shrink yet\n");
+            prt!(err, "Cannot shrink concurrently with grow\n");
             return self.throw(Errcode::EINVAL_dev_resize_shrink);
         }
 
@@ -1841,6 +1849,273 @@ impl Fs {
         Ok(())
     }
 
+    /// Online/offline device shrink: clamps allocations below @nbuckets,
+    /// evacuates all live data/btree/cached buckets in `[nbuckets, old_nbuckets)`,
+    /// flushes journal & discards (issuing `ZONE_RESET` for truncated SWR zones),
+    /// removes tail alloc/freespace/backpointer/bucket_gens entries, adjusts
+    /// free accounting, resizes in-memory bucket arrays, and persists `m.nbuckets`.
+    fn dev_resize_shrink(&self, ca: &Dev, nbuckets: u64, err: &mut Printbuf) -> Result<(), BchError> {
+        use core::sync::atomic::Ordering::Release;
+        use crate::alloc::background::alloc_to_v4;
+        use crate::alloc::backpointers::BackpointerPos;
+        use crate::alloc::discard::invalidate_one_bucket_by_bps;
+        use crate::alloc::write_point::WritePointSpecifier;
+        use crate::btree::bkey::pos;
+        use crate::btree::iter::{BtreeIter, BtreeIterFlags};
+        use crate::btree::write_buffer::WbMaybeFlush;
+        use crate::data::moving::{BucketMoves, MoveBucketKey, MoveStats, MovingCtxt};
+        use crate::data::update::{DataUpdateOpts, DataUpdateType};
+        use crate::format::Btree;
+        use crate::os::zoned::ZoneMgmtOp;
+        use crate::util::errno::Errno;
+        use pin_init::stack_pin_init;
+
+        struct ShrinkLimitGuard<'a>(&'a Dev);
+        impl Drop for ShrinkLimitGuard<'_> {
+            fn drop(&mut self) {
+                self.0.shrink_limit.store(u64::MAX, Release);
+            }
+        }
+
+        if ca.removing() {
+            return self.throw(Errcode::device_has_been_removed);
+        }
+
+        let mi = ca.mi.get();
+        let old_nbuckets = mi.nbuckets;
+        let first_bucket = u64::from(mi.first_bucket);
+        if nbuckets <= first_bucket || nbuckets >= old_nbuckets {
+            prt!(err, "Invalid shrink target nbuckets={} (first_bucket={}, current={})\n",
+                 nbuckets, first_bucket, old_nbuckets);
+            return self.throw(Errcode::EINVAL_dev_resize_shrink);
+        }
+
+        // For zoned devices, require whole-zone alignment and preserve all conventional zones
+        if let Some(z) = ca.zoned() {
+            let sub = u64::from(z.sub_buckets_per_zone);
+            if nbuckets < z.nr_conv_buckets() {
+                prt!(err, "Cannot shrink zoned device {} below conventional zones ({} buckets)\n",
+                     ca, z.nr_conv_buckets());
+                return self.throw(Errcode::EINVAL_dev_resize_shrink);
+            }
+            if sub > 1 && nbuckets % sub != 0 {
+                prt!(err, "Zoned shrink target {} buckets must be a multiple of sub_buckets_per_zone ({})\n",
+                     nbuckets, sub);
+                return self.throw(Errcode::EINVAL_dev_resize_shrink);
+            }
+        }
+
+        // Ensure no superblock copy or journal ring bucket lies at or above @nbuckets
+        let new_sectors = nbuckets.saturating_mul(u64::from(mi.bucket_size));
+        {
+            let sb = self.sb_lock();
+            let sb_sectors = 1u64 << sb.sb().layout.sb_max_size_bits;
+            for i in 0..usize::from(sb.sb().layout.nr_superblocks) {
+                let off = sb.sb().layout.sb_offset[i].get();
+                if off + sb_sectors > new_sectors {
+                    prt!(err, "Cannot shrink {}: superblock copy {} at sector {} lies past new end {}\n",
+                         ca, i, off, new_sectors);
+                    return self.throw(Errcode::EINVAL_dev_resize_shrink);
+                }
+            }
+        }
+        if ca.with_journal_ring(|r| r.buckets().iter().any(|&b| b >= nbuckets)) {
+            prt!(err, "Cannot shrink {}: journal ring has bucket(s) >= {}\n", ca, nbuckets);
+            return self.throw(Errcode::EINVAL_dev_resize_shrink);
+        }
+
+        // Prevent any new allocations in `[nbuckets, old_nbuckets)`
+        ca.shrink_limit.store(nbuckets, Release);
+        let _guard = ShrinkLimitGuard(ca);
+
+        let dev_u64 = u64::from(ca.dev_idx);
+        let dev_u8 = ca.dev_idx;
+
+        // Phase 1: Evacuate and discard all buckets in `[nbuckets, old_nbuckets)` (no state_lock held)
+        if self.flags.get(FsFlag::started) {
+            let stats = MoveStats::default();
+            let ctxt = MovingCtxt::new(self, &stats, WritePointSpecifier::COPYGC, true, None)?;
+            let trans = ctxt.trans();
+            let mut wb_flushed = WbMaybeFlush::new();
+
+            for _round in 0..8 {
+                self.evict_writepoints_above(dev_u8, nbuckets);
+                zoned::zoned_close_flush(self, Some(ca));
+
+                let mut to_evac: Vec<(u64, u8, DataType, u32, u32, u32)> = Vec::new();
+                let mut iter = BtreeIter::new(trans, Btree::alloc, pos(dev_u64, nbuckets),
+                                              BtreeIterFlags::PREFETCH);
+                let max_pos = pos(dev_u64, old_nbuckets.saturating_sub(1));
+                iter.for_each_max(trans, max_pos, |_t, _, k| {
+                    let a = alloc_to_v4(k);
+                    let dt = a.data_type();
+                    if dt != DataType::free || a.dirty_sectors != 0 || a.cached_sectors != 0 || a.stripe_sectors != 0 {
+                        let _ = to_evac.push((k.k.p.offset, a.generation, dt, a.dirty_sectors, a.cached_sectors, a.stripe_sectors));
+                    }
+                    Ok(())
+                })?;
+
+                if to_evac.is_empty() {
+                    break;
+                }
+
+                let mut moved_any = false;
+                for &(b, bgen, dt, dirty, cached, stripe) in &to_evac {
+                    if stripe != 0 || matches!(dt, DataType::stripe | DataType::parity) {
+                        prt!(err, "Cannot shrink {}: bucket {} holds erasure-coded stripe/parity data; evacuate or disable EC first\n",
+                             ca, b);
+                        return self.throw(Errcode::EINVAL_dev_resize_shrink);
+                    }
+                    if matches!(dt, DataType::sb | DataType::journal) {
+                        prt!(err, "Cannot shrink {}: bucket {} holds {:?} metadata\n", ca, b, dt);
+                        return self.throw(Errcode::EINVAL_dev_resize_shrink);
+                    }
+                    if dirty != 0 {
+                        let data_opts = DataUpdateOpts {
+                            type_: DataUpdateType::copygc,
+                            ..::pin_init::zeroed()
+                        };
+                        stack_pin_init!(let moves = BucketMoves::new());
+                        ctxt.evacuate_bucket(&moves, MoveBucketKey { bucket: pos(dev_u64, b), generation: u32::from(bgen) }, data_opts)?;
+                        ctxt.flush_all();
+                        moved_any = true;
+                    } else if cached != 0 {
+                        let _ = invalidate_one_bucket_by_bps(trans, ca, pos(dev_u64, b), bgen, &mut wb_flushed);
+                        moved_any = true;
+                    }
+                }
+
+                if moved_any {
+                    ctxt.flush_all();
+                }
+                let _ = trans.write_buffer_flush_sync();
+                let _ = self.journal_flush();
+                self.do_discards_async();
+                ca.do_invalidates();
+                // Allow discard/invalidate workers to drain need_discard -> free
+                #[cfg(kernel)]
+                unsafe { c::schedule_timeout_uninterruptible((c::HZ / 2) as isize); }
+            }
+        }
+
+        // Phase 2: Under state_lock_write, verify tail is completely free and commit shrink
+        let state = self.state_lock_write();
+        if ca.removing() {
+            return self.throw(Errcode::device_has_been_removed);
+        }
+        self.evict_writepoints_above(dev_u8, nbuckets);
+        zoned::zoned_close_flush(self, Some(ca));
+
+        // Verify no open buckets remain in `[nbuckets, old_nbuckets)`
+        for b in nbuckets..old_nbuckets {
+            if self.bucket_is_open(u32::from(ca.dev_idx), b) {
+                prt!(err, "Cannot shrink {}: bucket {} is still open\n", ca, b);
+                return Err(BchError::from(Errno::EBUSY));
+            }
+        }
+
+        // Flush alloc write buffer and verify every tail bucket is completely free
+        let mut busy_bucket: Option<(u64, DataType, u32, u32)> = None;
+        {
+            let trans = crate::btree_trans!(self);
+            let _ = trans.write_buffer_flush_sync();
+            let mut iter = BtreeIter::new(&trans, Btree::alloc, pos(dev_u64, nbuckets),
+                                          BtreeIterFlags::PREFETCH);
+            let max_pos = pos(dev_u64, old_nbuckets.saturating_sub(1));
+            iter.for_each_max(&trans, max_pos, |_t, _, k| {
+                let a = alloc_to_v4(k);
+                let dt = a.data_type();
+                if dt != DataType::free || a.dirty_sectors != 0 || a.cached_sectors != 0 || a.stripe_sectors != 0 {
+                    busy_bucket = Some((k.k.p.offset, dt, a.dirty_sectors, a.cached_sectors));
+                }
+                Ok(())
+            })?;
+        }
+        if let Some((b, dt, dirty, cached)) = busy_bucket {
+            prt!(err, "Cannot shrink {}: bucket {} still in use (type={:?}, dirty={}, cached={}); retry after discards drain\n",
+                 ca, b, dt, dirty, cached);
+            return Err(BchError::from(Errno::EBUSY));
+        }
+
+        // Remove tail range from freespace, backpointers, bucket_gens, and alloc btrees
+        let tail_start = pos(dev_u64, nbuckets);
+        let tail_end = pos(dev_u64, old_nbuckets);
+        self.btree_delete_range(Btree::freespace, tail_start, tail_end,
+                                BtreeIterFlags::empty(), UpdateTriggerFlags::NORUN)?;
+        let bp_start = *BackpointerPos::bucket_range(ca, tail_start).start();
+        let bp_end = BackpointerPos::bucket_range(ca, pos(dev_u64, old_nbuckets - 1)).end().successor();
+        self.btree_delete_range(Btree::backpointers, bp_start, bp_end,
+                                BtreeIterFlags::empty(), UpdateTriggerFlags::NORUN)?;
+        {
+            use crate::alloc::background::BucketGensPos;
+            use crate::alloc::format::BucketGens;
+            use crate::btree::bkey::BkeyV;
+            let bg_pos = BucketGensPos::new(tail_start);
+            let bg_del_start = if bg_pos.idx != 0 {
+                self.trans_commit_do(None, CommitFlags::NO_ENOSPC, |t| {
+                    let mut iter = BtreeIter::new(t, Btree::bucket_gens, bg_pos.key,
+                                                  BtreeIterFlags::INTENT);
+                    let k = iter.peek_slot(t)?;
+                    if let Some(g) = k.and_then(|k| k.arm::<BucketGens>()) {
+                        let mut u = t.bkey_reassemble(g)?;
+                        for slot in &mut u.v_mut().gens[bg_pos.idx..] {
+                            *slot = 0;
+                        }
+                        t.update(&mut iter, u, UpdateTriggerFlags::empty())?;
+                    }
+                    Ok(())
+                })?;
+                bg_pos.key.nosnap_successor()
+            } else {
+                bg_pos.key
+            };
+            let bg_del_end = BucketGensPos::new(pos(dev_u64, old_nbuckets - 1)).key.nosnap_successor();
+            if bg_del_start < bg_del_end {
+                self.btree_delete_range(Btree::bucket_gens, bg_del_start, bg_del_end,
+                                        BtreeIterFlags::empty(), UpdateTriggerFlags::NORUN)?;
+            }
+        }
+        self.btree_delete_range(Btree::alloc, tail_start, tail_end,
+                                BtreeIterFlags::empty(), UpdateTriggerFlags::NORUN)?;
+
+        // Adjust DevDataType(free) accounting by -(old_nbuckets - nbuckets)
+        let removed_buckets = old_nbuckets - nbuckets;
+        self.trans_commit_do(None, CommitFlags::NO_ENOSPC, |t| {
+            accounting::add(t, accounting::DevDataType { dev: ca.dev_idx, data_type: DataType::free.into() },
+                            accounting::DevDataTypeCounters {
+                                buckets: -(removed_buckets as i64), sectors: 0, fragmented: 0,
+                            }, false)
+        })?;
+
+        // Shrink in-memory bucket_gens & backpointer bitmaps and persist superblock
+        ca.buckets_resize(&state, nbuckets)
+            .inspect_err(|e| prt!(err, "buckets_resize() shrink error: {}\n", e))?;
+        {
+            let mut sb = self.sb_lock();
+            sb.fs_member_mut(ca.dev_idx.into()).nbuckets = nbuckets.into();
+            self.write_super(&mut sb);
+        }
+
+        // For zoned devices, ensure every truncated SWR zone >= new_nr_zones is
+        // hardware-reset (releasing cloud backing files immediately on ublk-gdrive-zoned).
+        if let Some(z) = ca.zoned() {
+            if let Some(ca_io) = self.dev_get_ioref::<DevWriteRefKind>(ca.dev_idx.into()) {
+                let new_zones = nbuckets / u64::from(z.sub_buckets_per_zone);
+                let old_zones = (old_nbuckets / u64::from(z.sub_buckets_per_zone)).min(u64::from(z.nr_zones));
+                for zone in new_zones..old_zones {
+                    let sector = z.zone_start_sector(zone);
+                    let _ = blkdev::zone_mgmt(ca_io.bdev(), ZoneMgmtOp::Reset, sector, z.zone_sectors);
+                }
+            }
+        }
+
+        recalc_capacity(self);
+        self.log().info(message!(
+            "shrunk device {} from {} to {} buckets ({} removed)",
+            ca, old_nbuckets, nbuckets, removed_buckets));
+        Ok(())
+    }
+
     /* return with ref on ca->ref: */
     pub fn dev_lookup(&self, name: &CStr) -> Result<DevRef, BchError> {
         let name = name.to_bytes();
@@ -1868,6 +2143,11 @@ impl Fs {
 /* Resize on mount */
 
 impl Dev {
+    #[inline]
+    pub fn shrink_nbuckets_limit(&self) -> u64 {
+        self.shrink_limit.load(core::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn resize_alloc(&self, old_nbuckets: u64, new_nbuckets: u64) -> Result<(), BchError> {
         let fs = self.fs();
 

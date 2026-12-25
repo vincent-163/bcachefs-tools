@@ -206,7 +206,7 @@ impl<'a> InFlight<'a> {
             let mut ec_planned_rel = 0u32;
             let track = if let Some((bucket, unflushed)) = nocow {
                 ReplicaTrack::Nocow { bucket, unflushed }
-            } else if !matches!(ty, DataType::btree | DataType::journal) && ca.is_swr_bucket(bucket) {
+            } else if ty != DataType::journal && ca.is_swr_bucket(bucket) {
                 if let Some(ob) = fs.open_bucket(ptr.dev().into(), bucket) {
                     ob.zoned_io_submitted.store(true, Relaxed);
                     is_ec_zoned = !ob.ec.load(Relaxed).is_null();
@@ -234,9 +234,14 @@ impl<'a> InFlight<'a> {
                         }
                     }
                 }
-                // Non-EC zoned writes use parallel REQ_OP_ZONE_APPEND + offset remap.
-                // EC zoned data blocks use ordered REQ_OP_WRITE at exact planned_offset.
-                let use_append = !is_ec_zoned && key_range.is_some() && blkdev::max_zone_append_sectors(ca.bdev()) != 0;
+                // Non-EC zoned writes (user data and SWR btree nodes) use parallel
+                // REQ_OP_ZONE_APPEND + offset remap. EC zoned data blocks use ordered
+                // REQ_OP_WRITE at exact planned_offset.
+                let max_append = blkdev::max_zone_append_sectors(ca.bdev());
+                let use_append = !is_ec_zoned
+                    && key_range.is_some()
+                    && max_append != 0
+                    && sectors <= max_append;
                 let (ks, ke) = if use_append {
                     let op_mask = (1u32 << c::REQ_OP_BITS) - 1;
                     bio_opf = (opf & !op_mask) | c::req_op_REQ_OP_ZONE_APPEND;
@@ -392,4 +397,21 @@ pub async fn write_replicas<O: BioOwner<Owns = Data>>(fs: &Fs, bio: Remapped<'_,
      */
     io.submit::<DevReadRefKind>(head, range, opf, ty, k, Refs::Get, Resume::queue(Queue::system_dfl())).await;
     io.wait(at).await
+}
+
+/// Like `write_replicas()`, but enables `REQ_OP_ZONE_APPEND` for SWR replicas
+/// and returns any sector remaps so callers (such as SWR btree node initial
+/// writes) can update their key pointers before making the node reachable.
+#[args_stored_once]
+pub async fn write_replicas_with_appends<O: BioOwner<Owns = Data>>(
+    fs: &Fs, bio: Remapped<'_, O, &[u8]>, ty: DataType, k: &BkeyI, at: Resume<'_>,
+) -> (ReplicaErrs, Vec<AppendRemap>) {
+    let mut bio = bio;
+    let (head, range) = bio.split();
+    let opf = head.opf();
+    let mut io = InFlight::new(fs);
+    io.submit_tracked::<DevReadRefKind>(
+        head, range, opf, ty, k, Refs::Get, Some((0, 1)), Resume::queue(Queue::system_dfl()),
+    ).await;
+    io.wait_with_appends(at).await
 }

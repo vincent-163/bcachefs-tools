@@ -262,6 +262,28 @@ impl Fs {
         }
     }
 
+    /// Evict any open bucket on @dev with `bucket >= min_bucket` from every
+    /// write point (used before shrinking a device to @min_bucket).
+    pub(crate) fn evict_writepoints_above(&self, dev: u8, min_bucket: u64) {
+        let a = &self.allocator;
+        let all_wps = [
+            &a.btree_write_point,
+            &a.reconcile_write_point,
+        ];
+        for wp in all_wps.into_iter().chain(a.write_points.iter()) {
+            let mut g = wp.alloc.lock.lock();
+            let evicted: OpenBuckets = g.ptrs.extract_if(.., |i| {
+                let ob = i.get(self);
+                ob.id().dev() == dev && ob.id().bucket() >= min_bucket
+            }).collect();
+            if !evicted.is_empty() {
+                g.sectors_free = 0;
+            }
+            drop(g);
+            evicted.into_iter().for_each(|i| i.put(self));
+        }
+    }
+
     /// Evict an idle SWR open bucket from another WritePoint when a zoned
     /// device hits its hardware max_open_zones limit, and for logical
     /// sub-bucket zoned devices also finish any idle open physical zone so the

@@ -369,16 +369,25 @@ impl Dev {
             .map_or(0, |z| z.max_zone_append_sectors)
     }
 
+    /// True if this zoned device allocates `DataType::btree` buckets in SWR
+    /// zones rather than conventional zones (enabled on low-conv zoned devices
+    /// such as ZNS SSDs and cloud-backed ublk zoned devices with <= 32 conv zones,
+    /// while preserving large CMR conventional areas on physical HM-SMR HDDs).
+    pub fn zoned_btree_uses_swr(&self) -> bool {
+        self.zoned().is_some_and(|z| z.nr_conv_zones <= 32)
+    }
+
     /// Bucket allocation range `[min, max)` on this device for @data_type.
     pub fn alloc_bucket_range(&self, data_type: DataType) -> (u64, u64) {
         let first = u64::from(self.mi.get().first_bucket);
-        let end = self.mi.get().nbuckets;
+        let end = self.mi.get().nbuckets.min(self.shrink_nbuckets_limit());
         let Some(z) = self.zoned() else {
             return (first, end);
         };
         let conv_end = z.nr_conv_buckets().min(end);
         match data_type {
-            DataType::btree | DataType::journal | DataType::sb => (first, conv_end),
+            DataType::journal | DataType::sb => (first, conv_end),
+            DataType::btree if !self.zoned_btree_uses_swr() || self.fs().flags.get(FsFlag::going_ro) => (first, conv_end),
             _ => (first.max(conv_end), end),
         }
     }
@@ -403,7 +412,7 @@ impl Dev {
             return None;
         }
         let s = z.sub_buckets_per_zone;
-        let nbuckets = self.mi.get().nbuckets;
+        let nbuckets = self.mi.get().nbuckets.min(self.shrink_nbuckets_limit());
         for zone in u64::from(z.nr_conv_zones)..u64::from(z.nr_zones) {
             if z.zone_unwritable(zone) {
                 continue;
@@ -1314,6 +1323,31 @@ pub fn fs_zoned_reconcile(fs: &Fs) -> Result<(), BchError> {
 
     fs.zoned_clamp_writepoints();
     Ok(())
+}
+
+impl Fs {
+    /// True if btree node pointer key @k has any valid pointer targeting a
+    /// zoned SWR bucket (requiring `REQ_OP_ZONE_APPEND` on initial write and
+    /// CoW full-node rewrite on subsequent writes instead of in-place bset append).
+    pub fn btree_key_has_swr_ptr(&self, k: crate::btree::bkey::BkeySC<'_>) -> bool {
+        use crate::btree::bkey::BkeyV;
+        use crate::data::ptrs::BkeyVPtrs;
+        if !self.feature(SbFeature::zoned) {
+            return false;
+        }
+        let Some(ptrs) = k.arm::<crate::data::ptrs::Ptrs>() else {
+            return false;
+        };
+        let rcu = read_lock();
+        for p in ptrs.ptrs(self) {
+            if let Some(ca) = self.dev_rcu(p.dev().into(), &rcu) {
+                if ca.is_swr_bucket(ca.ptr_bucket(p)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Debugfs streaming dump of all zones on all zoned devices (`/sys/kernel/debug/bcachefs/<fs>/zones`).

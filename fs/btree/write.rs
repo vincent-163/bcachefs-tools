@@ -24,7 +24,9 @@ use crate::util::errno::Errno;
 use crate::data::extents_format::{BKEY_BTREE_PTR_U64s_MAX, BtreePtrV2};
 use crate::data::ptrs::{IoFailures, Ptrs, PtrsMut};
 use crate::data::reconcile::trigger::SetNeedsReconcileCtx;
-use crate::data::write_replicas::write_replicas;
+use crate::data::write::WriteFlags;
+use crate::data::write_replicas::{write_replicas_with_appends, AppendRemap};
+use crate::alloc::disk_groups_format::TargetEncoded;
 use crate::data_structures::list::Walk;
 use crate::debug::trace::events;
 use crate::errcode::{BchError, Errcode};
@@ -103,6 +105,7 @@ fn start_next_write(f: BtreeNodeFlags, only_if_need: bool, written: bool) -> Opt
     let blocked = if pending { f.prev_write_blocked() } else { f.write_blocked() };
 
     if !f.dirty() ||
+       f.dying() ||
        (only_if_need && !pending && !f.need_write()) ||
        f.never_write() ||
        blocked ||
@@ -152,7 +155,8 @@ fn write_done(fs: &Fs, b: LockedNode<'_, BtreeNode>) {
     }
 }
 
-fn write_update_key(t: &TransAttempt<'_, '_>, key: &NodeKey, failed: &IoFailures, b: &BtreeNode)
+fn write_update_key(t: &TransAttempt<'_, '_>, key: &NodeKey, failed: &IoFailures,
+                    appends: &[AppendRemap], b: &BtreeNode)
     -> Result<(), BchError>
 {
     let fs = t.fs();
@@ -170,6 +174,17 @@ fn write_update_key(t: &TransAttempt<'_, '_>, key: &NodeKey, failed: &IoFailures
     const V2: &str = "a written node's key a btree_ptr_v2: v1 nodes are need_rewrite from their read, never dirtied";
     let w = BkeySC::from(&**key).arm::<BtreePtrV2>().expect(V2);
     n.reborrow().arm::<BtreePtrV2>().expect(V2).v_mut().sectors_written = w.v().sectors_written;
+
+    for r in appends {
+        if r.actual_sector != r.planned_offset {
+            for p in n.reborrow().arm::<PtrsMut>().expect("a btree node pointer, with pointers").ptrs_mut(fs) {
+                if p.dev() == r.dev && p.offset() == r.planned_offset {
+                    p.set_offset(r.actual_sector);
+                    break;
+                }
+            }
+        }
+    }
 
     n.reborrow().arm::<PtrsMut>().expect("a btree node pointer, with pointers")
         .drop_ptrs_noerror(fs, |p| failed.dev(p.p.ptr.dev().into()).is_some());
@@ -190,38 +205,66 @@ fn write_update_key(t: &TransAttempt<'_, '_>, key: &NodeKey, failed: &IoFailures
                             failed.is_empty())
 }
 
+fn swr_rewrite_node(t: &TransAttempt<'_, '_>, b: &BtreeNode) -> Result<(), BchError> {
+    let mut iter = match BtreeNodeIter::at_node(t, b) {
+        Err(e) if e == BchError::from(Errcode::btree_node_dying) => return Ok(()),
+        r => r?,
+    };
+    let node = BtreeNodeRef::from(
+        iter.iter().node(t).expect("the node the iterator was got for, at its level").node(),
+    );
+    t.btree_node_rewrite(
+        iter.iter(),
+        node,
+        TargetEncoded::NONE,
+        CommitOpts::new()
+            .watermark(Watermark::interior_updates)
+            .flags(CommitFlags::JOURNAL_RECLAIM | CommitFlags::NO_ENOSPC | CommitFlags::NO_CHECK_RW),
+        WriteFlags::empty(),
+    )
+}
+
 /// A node's write, sorted and sealed by node_write(), on write_complete_wq:
 /// written to each device of the node's key, the key updated - on the node's
 /// shard cpu where it has one - and the write done.
+///
+/// When `w` is `None`, the node lives on a zoned SWR device and already has
+/// sectors written on disk (`!first`); instead of an illegal in-place bset
+/// append, we CoW-rewrite the compacted full node to a fresh SWR slot.
 #[in_place(NodeWriteFut, Start)]
-async fn write_task<'h>(wbio: Pin<&'h mut Bio>, fs: &'h BackRef<Fs>, b: BackRef<BtreeNode>, w: BsetWrite,
+async fn write_task<'h>(wbio: Pin<&'h mut Bio>, fs: &'h BackRef<Fs>, b: BackRef<BtreeNode>, w: Option<BsetWrite>,
                         key: NodeKey, sector_offset: u16, shard_cpu: Option<u16>, start_time: u64) {
     let fs = &**fs;
 
-    let mut at = key;
-    for ptr in BkeyS::from(&mut *at).arm::<PtrsMut>().expect("a btree node pointer, with pointers").ptrs_mut(fs) {
-        ptr.set_offset(ptr.offset() + u64::from(sector_offset));
-    }
+    let (first, failed, appends) = if let Some(w) = w {
+        let mut at = key.clone();
+        for ptr in BkeyS::from(&mut *at).arm::<PtrsMut>().expect("a btree node pointer, with pointers").ptrs_mut(fs) {
+            ptr.set_offset(ptr.offset() + u64::from(sector_offset));
+        }
 
-    // its task's home's, which owns no buffers: remapped to the write's
-    // bounce for the replicas' IO
-    let mut io = wbio;
-    let bio = io.remap_write(&w.bounce[..w.len()]).expect("a node, into a bio with room for BIO_MAX_VECS bvecs");
-    let errs = write_replicas(fs, bio, DataType::btree, &*at, Resume::INLINE).await;
+        // its task's home's, which owns no buffers: remapped to the write's
+        // bounce for the replicas' IO
+        let mut io = wbio;
+        let bio = io.remap_write(&w.bounce[..w.io_len()]).expect("a node, into a bio with room for BIO_MAX_VECS bvecs");
+        let (errs, appends) = write_replicas_with_appends(fs, bio, DataType::btree, &*at, Resume::INLINE).await;
 
-    /* in the last replica's endio */
-    let first = w.first;
-    drop(w);
+        /* in the last replica's endio */
+        let first = w.first;
+        drop(w);
 
-    let bc = &fs.btree.cache;
-    bc.nr_in_flight_inner.fetch_sub(1, Relaxed);
-    bc.update_throttle();
-    bc.nr_in_flight_wait.wake();
+        let bc = &fs.btree.cache;
+        bc.nr_in_flight_inner.fetch_sub(1, Relaxed);
+        bc.update_throttle();
+        bc.nr_in_flight_wait.wake();
 
-    b.flags.set_write_in_flight_inner(false, Release);
-    b.flags.wake();
+        b.flags.set_write_in_flight_inner(false, Release);
+        b.flags.wake();
 
-    let failed = errs.failures(fs);
+        (Some(first), errs.failures(fs), appends)
+    } else {
+        // Zoned SWR CoW rewrite path: no in-place disk IO was issued on `b`.
+        (None, IoFailures::default(), crate::util::alloc::Vec::new())
+    };
 
     let q: &Queue = &fs.btree.write_complete_wq;
     match shard_cpu {
@@ -234,23 +277,35 @@ async fn write_task<'h>(wbio: Pin<&'h mut Bio>, fs: &'h BackRef<Fs>, b: BackRef<
         trans.shard_cpu.set(cpu as i16);
     }
 
-    /*
-     * write_update_key() commits through the journal; on a dead
-     * journal that commit fails with journal_shutdown and there's no
-     * point burning lockrestart_do cycles trying. Skip the update — the
-     * read lock + write_done() step below still runs so
-     * write_in_flight clears and flushers/cancellers drain.
-     */
-    if fs.journal.error().is_ok() &&
-        (!first || !failed.is_empty())
-    {
-        let ret = trans.lockrestart_do(|t| write_update_key(t, &key, &failed, &b));
+    if let Some(first) = first {
+        let remapped = appends.iter().any(|r| r.actual_sector != r.planned_offset);
+
+        /*
+         * write_update_key() commits through the journal; on a dead
+         * journal that commit fails with journal_shutdown and there's no
+         * point burning lockrestart_do cycles trying. Skip the update — the
+         * read lock + write_done() step below still runs so
+         * write_in_flight clears and flushers/cancellers drain.
+         */
+        if fs.journal.error().is_ok() &&
+            (!first || !failed.is_empty() || remapped)
+        {
+            let ret = trans.lockrestart_do(|t| write_update_key(t, &key, &failed, &appends, &b));
+            if ret.is_err() {
+                b.flags.set_noevict(true, Relaxed);
+            }
+
+            if ret.is_err_and(|e| !e.matches(Errno::EROFS)) || !failed.is_empty() {
+                report_write_error(fs, &b, &key, ret, &failed);
+            }
+        }
+    } else if fs.journal.error().is_ok() && !fs.opts().nochanges.get() {
+        let ret = trans.lockrestart_do(|t| swr_rewrite_node(t, &b));
         if ret.is_err() {
             b.flags.set_noevict(true, Relaxed);
-        }
-
-        if ret.is_err_and(|e| !e.matches(Errno::EROFS)) || !failed.is_empty() {
-            report_write_error(fs, &b, &key, ret, &failed);
+            if ret.is_err_and(|e| !e.matches(Errno::EROFS)) {
+                report_write_error(fs, &b, &key, ret, &failed);
+            }
         }
     }
 
@@ -398,6 +453,28 @@ fn submit_write(fs: &Fs, b: LockedNode<'_, BtreeNode>, old: BtreeNodeFlags, ty: 
     assert!(contents.data().format == contents.format);
 
     let fs_ref = unsafe { BackRef::new(fs) };
+
+    // Zoned SWR btree nodes cannot receive incremental in-place bset appends
+    // once their initial 256 KiB slot has been written (`b.written != 0`).
+    // Delegate to an asynchronous CoW full-node rewrite on `write_complete_wq`
+    // (outside btree locks) that compacts all live keys into a fresh SWR slot.
+    if b.written.get() != 0 && fs.btree_key_has_swr_ptr(BkeySC::from(b.key())) {
+        if old.prev_write_pending() {
+            drop(fs.btree.interior_updates.take_pending_write(&b));
+        }
+        b.flags.set_just_written(false, Relaxed);
+        b.flags.set_write_in_flight_inner(false, Release);
+        b.flags.wake();
+
+        if fs.journal.error().is_err() || fs.opts().nochanges.get() {
+            b.flags.set_noevict(true, Relaxed);
+            write_done(fs, b);
+            return;
+        }
+        start_swr_rewrite(fs, fs_ref, b, start_time);
+        return;
+    }
+
     /* the bounce is the task's */
     let w = if old.prev_write_pending() {
         Some(fs.btree.interior_updates.take_pending_write(&b).expect("a pending write, built when it was made"))
@@ -485,7 +562,25 @@ fn start_write(fs: &Fs, fs_ref: BackRef<Fs>, b: LockedNode<'_, BtreeNode>, w: Bs
     let b = unsafe { BackRef::new(b.node()) };
     /* no block layer work while the caller holds btree node locks */
     slot.start_held(fs_ref, |fs| Spawn::Queue(&fs.btree.write_complete_wq), fs.tasks(),
-                    Start(b, w, key, sector_offset, shard_cpu, start_time));
+                    Start(b, Some(w), key, sector_offset, shard_cpu, start_time));
+}
+
+#[inline(never)]
+fn start_swr_rewrite(fs: &Fs, fs_ref: BackRef<Fs>, b: LockedNode<'_, BtreeNode>, start_time: u64) {
+    let contents = b.contents();
+    let mut key = NodeKey::default();
+    key.set_key(b.key());
+    let shard_cpu = b.shard(contents, fs).map(|shard| fs.inode_shard_cpu[shard].load(Relaxed));
+
+    let slot = {
+        let _noio = MemallocFlags::noio();
+        TaskSlot::exclusive_bio_in(&*NODE_WRITES, &NODE_WRITE_BVECS, c::BIO_MAX_VECS as u16, WRITE_OPF,
+                                   BioInPlace::init::<BchError, _>)
+    }.expect("a node write's box: its pool waits for an element");
+
+    let b = unsafe { BackRef::new(b.node()) };
+    slot.start_held(fs_ref, |fs| Spawn::Queue(&fs.btree.write_complete_wq), fs.tasks(),
+                    Start(b, None, key, 0, shard_cpu, start_time));
 }
 
 #[cold]
@@ -499,11 +594,12 @@ fn lifecycle_violated(fs: &Fs, b: &BtreeNode, ty: BtreeWriteType, old: BtreeNode
 /// buffer: in a BtreeNodeFirstEntry if it's the node's first, else a
 /// BtreeNodeEntry.
 pub struct BsetWrite {
-    bounce:  Bounce<'static>,
-    first:   bool,
-    keys_at: usize,
-    bytes:   usize,
-    sectors: u16,
+    bounce:   Bounce<'static>,
+    first:    bool,
+    keys_at:  usize,
+    bytes:    usize,
+    sectors:  u16,
+    io_bytes: usize,
 }
 
 impl BsetWrite {
@@ -546,7 +642,19 @@ impl BsetWrite {
         /* buffer must be a multiple of the block size */
         bytes = bytes.next_multiple_of(fs.block_bytes() as usize);
 
-        let mut bounce = bounce(fs, bytes)?;
+        // Initial writes to zoned SWR btree nodes pad the IO buffer to full
+        // `btree_bytes` (zero-filled tail) so every REQ_OP_ZONE_APPEND occupies
+        // an exact `btree_sectors` slot matching backpointer & alloc accounting,
+        // while `BtreePtrV2.sectors_written` stays at the compact `sectors_to_write`.
+        let btree_bytes = (fs.btree_sectors() as usize) << 9;
+        let pad_swr = first && fs.btree_key_has_swr_ptr(BkeySC::from(b.key(contents)));
+        let alloc_bytes = if pad_swr {
+            bytes.max(btree_bytes)
+        } else {
+            bytes
+        };
+
+        let mut bounce = bounce(fs, alloc_bytes)?;
         let buf = bounce.as_bytes_mut();
 
         if first {
@@ -584,7 +692,12 @@ impl BsetWrite {
             assert!(v2.v().sectors_written.get() == sectors_to_write);
         }
 
-        buf[bytes_to_write..(sectors_to_write as usize) << 9].fill(0);
+        let io_bytes = if pad_swr {
+            btree_bytes
+        } else {
+            (sectors_to_write as usize) << 9
+        };
+        buf[bytes_to_write..io_bytes].fill(0);
 
         let i = bset_at(buf, keys_at);
         assert!(b.written.get() + sectors_to_write <= fs.btree_sectors() as u16);
@@ -595,7 +708,7 @@ impl BsetWrite {
         i.set_offset(b.written.get());
         i.set_csum_type(fs.meta_checksum_type());
 
-        Some(Self { bounce, first, keys_at, bytes: bytes_to_write, sectors: sectors_to_write })
+        Some(Self { bounce, first, keys_at, bytes: bytes_to_write, sectors: sectors_to_write, io_bytes })
     }
 
     fn bset(&mut self) -> &mut Head<Bset> {
@@ -649,8 +762,8 @@ impl BsetWrite {
         Ok(())
     }
 
-    fn len(&self) -> usize {
-        (self.sectors as usize) << 9
+    fn io_len(&self) -> usize {
+        self.io_bytes
     }
 }
 

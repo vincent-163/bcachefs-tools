@@ -475,7 +475,8 @@ impl TransAttempt<'_, '_> {
         -> Result<Option<OpenBucket>, BchError>
     {
         if ca.zoned_sub_per_zone() <= 1 ||
-           matches!(req.data_type, DataType::btree | DataType::journal | DataType::sb) {
+           matches!(req.data_type, DataType::journal | DataType::sb) ||
+           (req.data_type == DataType::btree && (!ca.zoned_btree_uses_swr() || self.fs().flags.get(crate::fs::FsFlag::going_ro))) {
             return Ok(None);
         }
         let Some(b) = ca.zoned_sub_pick_open_bucket() else { return Ok(None) };
