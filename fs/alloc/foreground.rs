@@ -296,6 +296,10 @@ pub struct FsAllocator {
     pub last_stuck: AtomicUsize,
 
     pub open_buckets_events: EventCount,
+    /// Dedicated event count for zoned SWR open-zone slot / idle-zone wakes,
+    /// isolating both Sync and Async zoned waiters from high-frequency
+    /// `open_buckets_events` wakes on fast non-zoned devices (e.g. local SSD).
+    pub zoned_open_zone_events: EventCount,
     #[pin]
     pub open_buckets: [OpenBucketSlot; OPEN_BUCKETS_COUNT as usize],
     pub open_buckets_hash: [Volatile<Option<OpenBucketIdx>>; OPEN_BUCKETS_COUNT as usize],
@@ -393,15 +397,17 @@ pub enum AllocWait {
 pub enum Blocked {
     Freelist,
     OpenBuckets,
+    ZonedOpenZone,
     StripeBuf,
 }
 
 impl Blocked {
     pub fn events(self, fs: &Fs) -> &EventCount {
         match self {
-            Blocked::Freelist    => &fs.allocator.freelist_events,
-            Blocked::OpenBuckets => &fs.allocator.open_buckets_events,
-            Blocked::StripeBuf   => fs.ec.stripe_buf_mem.freed(),
+            Blocked::Freelist      => &fs.allocator.freelist_events,
+            Blocked::OpenBuckets   => &fs.allocator.open_buckets_events,
+            Blocked::ZonedOpenZone => &fs.allocator.zoned_open_zone_events,
+            Blocked::StripeBuf     => fs.ec.stripe_buf_mem.freed(),
         }
     }
 
@@ -496,6 +502,13 @@ nest! {
             pub skipped_nouse: u64,
             pub skipped_mi_btree_bitmap: u64,
         },
+
+        /* Zoned open-zone wait tracking (filters spurious wakes from other devices) */
+        pub zoned_wait_valid: bool,
+        pub zoned_wait_dev: u8,
+        pub zoned_seq_snapshot: u32,
+        pub zoned_wait_seq: u32,
+        pub zoned_wait_journal_seq: u64,
 
         /* Allocation attempt trace — dumped on allocator stuck */
         pub(crate) trace: AllocTrace,
@@ -857,10 +870,20 @@ impl Fs {
                             drop(evicted);
                             return Err(self.err(Errcode::erofs_no_writes));
                         }
-                        let blocked = req.block_on(self, Blocked::OpenBuckets);
+                        req.set_zoned_wait_dev(Some(dev));
+                        req.zoned_wait_seq = req.zoned_seq_snapshot;
+                        let need_jflush = req.counters.need_journal_commit != 0;
+                        if req.counters.skipped_need_journal_commit != 0 {
+                            req.zoned_wait_journal_seq = self.journal.lock.flushed_seq_ondisk.get();
+                        }
+                        let blocked = req.block_on(self, Blocked::ZonedOpenZone);
                         drop(g);
                         drop(evicted);
+                        if need_jflush {
+                            self.journal.flush_async();
+                        }
                         if limit != 0 && z.open_zones.load(core::sync::atomic::Ordering::Acquire) < limit {
+                            self.allocator.zoned_open_zone_events.wake();
                             self.allocator.open_buckets_events.wake();
                         }
                         self.event_inc(crate::debug::trace::events::zoned_open_zone_wait);
@@ -882,10 +905,13 @@ impl Fs {
                         drop(evicted);
                         return Err(self.err(Errcode::erofs_no_writes));
                     }
-                    let blocked = req.block_on(self, Blocked::OpenBuckets);
+                    req.set_zoned_wait_dev(Some(dev));
+                    req.zoned_wait_seq = req.zoned_seq_snapshot;
+                    let blocked = req.block_on(self, Blocked::ZonedOpenZone);
                     drop(g);
                     drop(evicted);
                     if z.open_zones.load(core::sync::atomic::Ordering::Acquire) < limit {
+                        self.allocator.zoned_open_zone_events.wake();
                         self.allocator.open_buckets_events.wake();
                     }
                     self.event_inc(crate::debug::trace::events::zoned_open_zone_wait);
@@ -1049,10 +1075,17 @@ impl Fs {
             *nr.open_buckets_partial_nr.place() += 1;
         }
 
-        a.open_buckets_events.wake();
-        if let Some(ca) = self.dev_rcu(dev, &read_lock()) {
-            ca.alloc_wake();
+        {
+            let rcu = read_lock();
+            if let Some(ca) = self.dev_rcu(dev, &rcu) {
+                if let Some(z) = ca.zoned() {
+                    z.bump_open_zone_seq();
+                    a.zoned_open_zone_events.wake();
+                }
+                ca.alloc_wake();
+            }
         }
+        a.open_buckets_events.wake();
     }
 
     /// The partial list's @i'th bucket taken off it, the list's pin with it.
@@ -1128,12 +1161,14 @@ impl Fs {
     pub fn alloc_wake_all(&self) {
         self.allocator.wake_all_counter.fetch_add(1, Relaxed);
         self.allocator.freelist_events.wake();
+        self.allocator.zoned_open_zone_events.wake();
     }
 
     /// Wake the freelist's waiters with no counter bumped: the only way off a
     /// waitlist for one giving up. The rest wait again.
     pub fn alloc_waiters_unpark(&self) {
         self.allocator.freelist_events.wake();
+        self.allocator.zoned_open_zone_events.wake();
     }
 }
 
@@ -1261,6 +1296,23 @@ impl<'r, 'f> AllocRequest<'r, 'f> {
         }
     }
 
+    pub fn zoned_wait_dev(&self) -> Option<u8> {
+        self.zoned_wait_valid.then_some(self.zoned_wait_dev)
+    }
+
+    pub fn set_zoned_wait_dev(&mut self, dev: Option<u8>) {
+        match dev {
+            Some(d) => {
+                self.zoned_wait_valid = true;
+                self.zoned_wait_dev = d;
+            }
+            None => {
+                self.zoned_wait_valid = false;
+                self.zoned_wait_dev = 0;
+            }
+        }
+    }
+
     pub fn may_wait(&self) -> bool {
         !matches!(self.wait, AllocWait::Never)
     }
@@ -1308,6 +1360,39 @@ impl Fs {
                     self.discards_await();
                 }
             }
+        }
+        false
+    }
+
+    /// Whether a zoned device that @req blocked on for an open-zone slot has
+    /// since made progress (an open zone became idle, closed, or dropped below
+    /// @req's watermark limit). Filters out spurious `open_buckets_events`
+    /// wakes caused by fast non-zoned devices (e.g. local SSD cache).
+    pub(crate) fn zoned_open_wait_advanced(&self, req: &AllocRequest) -> bool {
+        use core::sync::atomic::Ordering::Acquire;
+        if self.flags.get(FsFlag::emergency_ro) || self.flags.get(FsFlag::going_ro) {
+            return true;
+        }
+        let Some(dev) = req.zoned_wait_dev() else {
+            return true;
+        };
+        let rcu = read_lock();
+        let Some(ca) = self.dev_rcu(dev.into(), &rcu) else {
+            return true;
+        };
+        let Some(z) = ca.zoned() else {
+            return true;
+        };
+        if z.open_zone_seq.load(Acquire) != req.zoned_wait_seq {
+            return true;
+        }
+        let limit = zoned_open_zones_limit(z.effective_max_open, req.watermark);
+        if limit == 0 || z.open_zones.load(Acquire) < limit {
+            return true;
+        }
+        if req.counters.skipped_need_journal_commit != 0 &&
+           self.journal.lock.flushed_seq_ondisk.get() != req.zoned_wait_journal_seq {
+            return true;
         }
         false
     }
@@ -1447,24 +1532,47 @@ impl TransAttempt<'_, '_> {
         // block read_only_work forever
         let retry = |req: &mut AllocRequest| match on {
             Blocked::Freelist => (fs.flags.get(FsFlag::emergency_ro) || fs.alloc_wait_advanced(req)).then_some(()),
-            _                 => (ev.snapshot() != seen).then_some(()),
+            Blocked::ZonedOpenZone => fs.zoned_open_wait_advanced(req).then_some(()),
+            _ => (ev.snapshot() != seen).then_some(()),
         };
 
         self.unlock();
 
-        // Perform synchronous zoned idle-zone finish only after releasing all
-        // btree and SRCU locks so slow zone finishes never hold trans locks.
-        if matches!(on, Blocked::OpenBuckets) && fs.feature(crate::format::SbFeature::zoned) {
-            if fs.zoned_reclaim_open_zone(req.wp) {
+        // Perform synchronous zoned idle-zone reclaim only after releasing
+        // btree locks AND SRCU so slow ZONE_FINISH IOs never hold SRCU.
+        if matches!(on, Blocked::ZonedOpenZone) && req.zoned_wait_dev().is_some() {
+            if fs.zoned_open_wait_advanced(req) {
+                self.trans().srcu_check_drop(&mut self.trans().paths());
+                return;
+            }
+            self.unlock_long();
+            let allow_finish_healthy = req.watermark >= Watermark::btree
+                || req.counters.skipped_need_journal_commit != 0
+                || req.counters.skipped_nocow != 0
+                || req.counters.skipped_nouse != 0;
+            if fs.zoned_reclaim_open_zone(req.wp, req.zoned_wait_dev(), allow_finish_healthy) {
+                fs.allocator.zoned_open_zone_events.wake();
                 fs.allocator.open_buckets_events.wake();
                 return;
             }
         }
 
+        // Enforce SRCU hold budget even when `retry(req)` is already true so a
+        // tight wakeup loop can never pin SRCU across memory reclaim.
+        self.trans().srcu_check_drop(&mut self.trans().paths());
+
         let timeout = fs.opts.allocator_stuck_timeout.get() as isize * HZ as isize;
         if timeout > 0 {
             if self.wait_until_timeout(ev, || retry(req), timeout).is_some() {
                 return;
+            }
+            if matches!(on, Blocked::ZonedOpenZone) && req.zoned_wait_dev().is_some() {
+                self.unlock_long();
+                if fs.zoned_reclaim_open_zone(req.wp, req.zoned_wait_dev(), true) {
+                    fs.allocator.zoned_open_zone_events.wake();
+                    fs.allocator.open_buckets_events.wake();
+                    return;
+                }
             }
             fs.allocator_stuck(req, err);
         }

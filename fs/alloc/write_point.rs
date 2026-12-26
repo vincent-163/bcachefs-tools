@@ -228,7 +228,14 @@ impl Fs {
         for ca in self.rw_devs_rcu(&rcu) {
             if let Some(z) = ca.zoned() {
                 if z.effective_max_open != 0 {
-                    let dev_cap = z.effective_max_open.saturating_sub(2).max(1);
+                    // Keep hashed foreground write points well below the normal
+                    // watermark open-zone budget so idle write points + in-flight
+                    // IOs cannot pin the entire hardware open_zones pool.
+                    let normal_limit = crate::alloc::foreground::zoned_open_zones_limit(
+                        z.effective_max_open,
+                        crate::alloc::foreground::Watermark::normal,
+                    );
+                    let dev_cap = (normal_limit / 2).max(1);
                     cap = Some(cap.map_or(dev_cap, |c| c.min(dev_cap)));
                 }
             }
@@ -284,14 +291,29 @@ impl Fs {
         }
     }
 
-    /// Evict an idle SWR open bucket from another WritePoint when a zoned
-    /// device hits its hardware max_open_zones limit, and for logical
-    /// sub-bucket zoned devices also finish any idle open physical zone so the
-    /// hardware `open_zones` count actually drops. Uses try_lock() to avoid
-    /// any lock-ordering inversion with callers holding a WritePoint.
-    pub(crate) fn zoned_reclaim_open_zone(&self, skip_wp: Option<&WritePoint>) -> bool {
-        let reclaim_idle_sub_zone = || -> bool {
-            for dev_idx in 0..self.nr_devices() {
+    /// Reclaim an open-zone slot or idle an SWR zone when a zoned device hits
+    /// its open-zone limit.
+    ///
+    /// 1. Always finishes permanently unallocatable (`FINISH_HINT` / unwritable)
+    ///    idle open zones first.
+    /// 2. When `allow_finish_healthy` is true, finishes the **fullest** idle
+    ///    open zone (`wp_sub` descending) to minimize wasted zone padding.
+    /// 3. Evicts an SWR open bucket from another `WritePoint` (preferring
+    ///    truly-idle `pin == 1` buckets first, falling back to LRU active ones
+    ///    so their in-flight IO completion closes the bucket and wakes waiters).
+    ///    Returns `true` ONLY when a slot/zone became immediately reusable
+    ///    synchronously; if closing was queued asynchronously (`PadSub`/`Finish`
+    ///    or in-flight IO), returns `false` so callers sleep cleanly instead of
+    ///    spinning.
+    pub(crate) fn zoned_reclaim_open_zone(&self, skip_wp: Option<&WritePoint>,
+                                          target_dev: Option<u8>,
+                                          allow_finish_healthy: bool) -> bool {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+
+        let reclaim_idle_sub_zone = |finish_healthy: bool| -> bool {
+            let start = target_dev.map_or(0, u32::from);
+            let end = target_dev.map_or(self.nr_devices(), |d| u32::from(d) + 1);
+            for dev_idx in start..end {
                 let ca_opt = {
                     let rcu = read_lock();
                     self.dev_rcu(dev_idx, &rcu)
@@ -302,7 +324,7 @@ impl Fs {
                         .flatten()
                 };
                 if let Some(ca_io) = ca_opt {
-                    if ca_io.zoned_sub_reclaim_idle_open_zone() {
+                    if ca_io.zoned_sub_reclaim_idle_open_zone(finish_healthy) {
                         return true;
                     }
                 }
@@ -310,61 +332,89 @@ impl Fs {
             false
         };
 
-        let try_evict_wp = |wp: &WritePoint| -> bool {
+        // Step 1: Always clean up permanently unallocatable idle zones first.
+        if reclaim_idle_sub_zone(false) {
+            return true;
+        }
+        // Step 2: When explicitly allowed, finish the fullest healthy idle zone.
+        if allow_finish_healthy && reclaim_idle_sub_zone(true) {
+            return true;
+        }
+
+        // Step 3: Evict an SWR open bucket from another WritePoint.
+        // Snapshot open_zone_seq on the evicted device(s) so we only return
+        // true if eviction synchronously made a zone idle or closed a zone.
+        let try_evict_wp = |wp: &WritePoint, idle_only: bool| -> Option<bool> {
             if skip_wp.is_some_and(|s| core::ptr::eq(s, wp)) {
-                return false;
+                return None;
             }
             let Some(mut g) = wp.alloc.lock.try_lock() else {
-                return false;
+                return None;
             };
-            let evicted: OpenBuckets = g.ptrs.extract_if(.., |i| {
-                let ob = i.get(self);
-                ob.ca().is_swr_bucket(ob.id().bucket())
-            }).collect();
+            let matches_bucket = |ob: &crate::alloc::foreground::OpenBucketRef| {
+                let dev_ok = target_dev.is_none_or(|d| ob.id().dev() == d);
+                let pin_ok = !idle_only || ob.pin.load(Relaxed) == 1;
+                dev_ok && pin_ok && ob.ca().is_swr_bucket(ob.id().bucket())
+            };
+            let evicted: OpenBuckets = g.ptrs.extract_if(.., |i| matches_bucket(&i.get(self))).collect();
             if evicted.is_empty() {
-                return false;
+                return None;
+            }
+            let mut before_seq: crate::data_structures::array_vec::ArrayVec<(u8, u32), 8> =
+                crate::data_structures::array_vec::ArrayVec::new();
+            for i in &evicted {
+                let ob = i.get(self);
+                if let Some(z) = ob.ca().zoned() {
+                    let _ = before_seq.push((ob.id().dev(), z.open_zone_seq.load(Acquire)));
+                }
             }
             g.sectors_free = 0;
             drop(g);
             evicted.into_iter().for_each(|i| i.put(self));
-            // In sub-bucket mode, closing a partial/full sub-bucket leaves the
-            // physical zone open (SUB_STATE_ZONE_OPEN) until explicitly finished.
-            let _ = reclaim_idle_sub_zone();
-            true
+
+            let rcu = read_lock();
+            let sync_progress = before_seq.iter().any(|&(dev, seq)| {
+                self.dev_rcu(dev.into(), &rcu)
+                    .and_then(|ca| ca.zoned())
+                    .is_some_and(|z| z.open_zone_seq.load(Acquire) != seq)
+            });
+            Some(sync_progress)
         };
 
-        if reclaim_idle_sub_zone() {
-            return true;
-        }
-
         let a = &self.allocator;
-        if try_evict_wp(&a.reconcile_write_point) || try_evict_wp(&self.copygc.write_point) {
-            return true;
-        }
-
         let nr = a.write_points_hash_lock.write_points_nr.get() as usize;
-        // Prefer the least-recently-used hashed write point holding an SWR bucket
-        let mut best: Option<(usize, u64)> = None;
-        for (idx, wp) in a.write_points[..nr].iter().enumerate() {
-            if skip_wp.is_some_and(|s| core::ptr::eq(s, wp)) {
-                continue;
+
+        // First pass: truly idle WritePoints (pin == 1); second pass: LRU active WritePoints
+        for idle_only in [true, false] {
+            if let Some(sync) = try_evict_wp(&a.reconcile_write_point, idle_only) {
+                return sync;
             }
-            let ts = wp.alloc.lock.last_used.get();
-            if best.is_none_or(|(_, bts)| ts < bts) {
-                best = Some((idx, ts));
+            if let Some(sync) = try_evict_wp(&self.copygc.write_point, idle_only) {
+                return sync;
+            }
+
+            let mut best: Option<(usize, u64)> = None;
+            for (idx, wp) in a.write_points[..nr].iter().enumerate() {
+                if skip_wp.is_some_and(|s| core::ptr::eq(s, wp)) {
+                    continue;
+                }
+                let ts = wp.alloc.lock.last_used.get();
+                if best.is_none_or(|(_, bts)| ts < bts) {
+                    best = Some((idx, ts));
+                }
+            }
+            if let Some((idx, _)) = best {
+                if let Some(sync) = try_evict_wp(&a.write_points[idx], idle_only) {
+                    return sync;
+                }
+            }
+            for wp in &a.write_points[..nr] {
+                if let Some(sync) = try_evict_wp(wp, idle_only) {
+                    return sync;
+                }
             }
         }
-        if let Some((idx, _)) = best {
-            if try_evict_wp(&a.write_points[idx]) {
-                return true;
-            }
-        }
-        for wp in &a.write_points[..nr] {
-            if try_evict_wp(wp) {
-                return true;
-            }
-        }
-        reclaim_idle_sub_zone()
+        false
     }
 
     /// One more write point in use - its last specifier, which nothing may

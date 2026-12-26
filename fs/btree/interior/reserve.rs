@@ -169,20 +169,25 @@ impl<'t> InteriorUpdate<'t> {
                             {
                                 // Avoid hold-and-wait deadlock on zoned max_open_zones:
                                 // drop partially reserved nodes (and their SWR OpenBucket
-                                // pins) before sleeping so completion workers can make
-                                // forward progress and release open zones.
-                                trans.unlock_from(paths, crate::ret_ip!());
+                                // pins) AND SRCU before reclaiming/sleeping so completion
+                                // workers can make forward progress and release open zones.
+                                trans.unlock_long_from(paths, crate::ret_ip!());
                                 self.reserve_put();
-                                let _ = fs.zoned_reclaim_open_zone(None);
-                                let ev = &fs.allocator.open_buckets_events;
-                                let s = ev.snapshot();
-                                let wait_jiffies = (crate::os::kernel::HZ / 50).max(1) as isize;
-                                let _ = trans.wait_until_timeout_in(
-                                    paths,
-                                    ev,
-                                    || (ev.snapshot() != s || fs.flags.get(crate::fs::FsFlag::emergency_ro)).then_some(()),
-                                    wait_jiffies,
-                                );
+                                let reclaimed = fs.zoned_reclaim_open_zone(None, req.zoned_wait_dev(), true);
+                                if !reclaimed && !fs.zoned_open_wait_advanced(&req) {
+                                    let ev = if req.zoned_wait_dev().is_some() {
+                                        &fs.allocator.zoned_open_zone_events
+                                    } else {
+                                        &fs.allocator.open_buckets_events
+                                    };
+                                    let wait_jiffies = (crate::os::kernel::HZ / 20).max(1) as isize;
+                                    let _ = trans.wait_until_timeout_in(
+                                        paths,
+                                        ev,
+                                        || (fs.zoned_open_wait_advanced(&req) || fs.flags.get(crate::fs::FsFlag::emergency_ro)).then_some(()),
+                                        wait_jiffies,
+                                    );
+                                }
                                 req.wait = AllocWait::Sync(None);
                                 if fs.flags.get(crate::fs::FsFlag::emergency_ro) {
                                     break fs.throw(Errcode::emergency_ro);

@@ -182,6 +182,7 @@ impl StateLockWrite<'_> {
         fs.flags.set(Flag::going_ro, true);
         // Wake any workers sleeping in wait_on_allocator (e.g. zoned open-zone
         // limit) so they observe going_ro and exit before reconcile_stop() blocks.
+        fs.allocator.zoned_open_zone_events.wake();
         fs.allocator.open_buckets_events.wake();
         fs.alloc_waiters_unpark();
 

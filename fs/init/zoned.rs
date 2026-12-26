@@ -14,6 +14,7 @@ use crate::alloc::foreground::OpenBucketSlot;
 use crate::btree::bkey::pos;
 use crate::btree::iter::{BtreeIter, BtreeIterFlags};
 use crate::btree_trans;
+use crate::data_structures::array_vec::ArrayVec;
 use crate::debug::trace::events;
 use crate::errcode::{BchError, Errcode};
 use crate::format::{Btree, DataType, Sb, SbFeature};
@@ -34,6 +35,20 @@ pub const ZONE_FLAG_CONV: u8 = 1 << 0;
 pub const ZONE_FLAG_OFFLINE: u8 = 1 << 1;
 pub const ZONE_FLAG_READONLY: u8 = 1 << 2;
 pub const ZONE_FLAG_QUARANTINE: u8 = 1 << 3;
+/// Idle hardware-open zone whose current `wp_sub` bucket is permanently
+/// unallocatable (`data_type != free` or `bucket_nouse`): skipped by
+/// `bucket_alloc_zoned_open_sub()` and prioritized for `ZONE_FINISH` by
+/// `zoned_sub_reclaim_idle_open_zone()` so a single stale zone can never
+/// poison global open-zone packing.
+pub const ZONE_FLAG_FINISH_HINT: u8 = 1 << 4;
+
+/// Lock-free open-zone slot table capacity (covers typical `max_open_zones`
+/// up to 128 in O(open_zones) without scanning 100k+ zones; overflow falls
+/// back cleanly to a full `zone_sub` scan).
+pub const ZONED_OPEN_SLOTS: usize = 128;
+
+/// Maximum idle open-zone candidates returned per allocation / reclaim query.
+pub const ZONED_OPEN_CANDIDATES_MAX: usize = 64;
 
 /// Per-physical-zone atomic state bits for logical sub-buckets (`zone_sub[z]`):
 /// - bits 0..16: `wp_sub` (`0..=sub_buckets_per_zone`), the next sub-bucket at hardware WP
@@ -90,7 +105,13 @@ pub struct DevZoned {
     pub effective_max_open: u32,
     pub max_zone_append_sectors: u32,
     pub open_zones: AtomicU32,
+    pub open_zone_seq: AtomicU32,
     pub open_zone_wait: EventCount,
+    /// Lock-free index of zones currently having `SUB_STATE_ZONE_OPEN` set
+    /// (`zone + 1`, or `0` for empty). Updated only while the caller holds
+    /// exclusive `SUB_STATE_OPEN` or `SUB_STATE_RESETTING` on that zone.
+    pub open_zone_slots: [AtomicU32; ZONED_OPEN_SLOTS],
+    pub open_zone_overflow: AtomicU32,
     pub zone_cap: Vec<u32>,
     pub zone_flags: Vec<AtomicU8>,
     /// Length `nr_zones` when `sub_buckets_per_zone > 1`, empty when `== 1`.
@@ -98,6 +119,203 @@ pub struct DevZoned {
 }
 
 impl DevZoned {
+    #[inline]
+    pub fn bump_open_zone_seq(&self) {
+        self.open_zone_seq.fetch_add(1, Release);
+    }
+
+    #[inline]
+    pub fn open_slot_insert(&self, zone: u32) {
+        let needle = zone.wrapping_add(1);
+        for slot in &self.open_zone_slots {
+            if slot.load(Relaxed) == 0 &&
+               slot.compare_exchange(0, needle, AcqRel, Relaxed).is_ok() {
+                return;
+            }
+        }
+        self.open_zone_overflow.fetch_add(1, AcqRel);
+    }
+
+    #[inline]
+    pub fn open_slot_remove(&self, zone: u32) {
+        let needle = zone.wrapping_add(1);
+        for slot in &self.open_zone_slots {
+            if slot.load(Relaxed) == needle &&
+               slot.compare_exchange(needle, 0, AcqRel, Relaxed).is_ok() {
+                return;
+            }
+        }
+        let mut ov = self.open_zone_overflow.load(Acquire);
+        while ov > 0 {
+            match self.open_zone_overflow.compare_exchange_weak(ov, ov - 1, AcqRel, Acquire) {
+                Ok(_) => break,
+                Err(actual) => ov = actual,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn zone_finish_hint(&self, zone: u64) -> bool {
+        self.zone_flags.get(zone as usize).is_some_and(|f| {
+            f.load(Relaxed) & ZONE_FLAG_FINISH_HINT != 0
+        })
+    }
+
+    #[inline]
+    pub fn zone_clear_finish_hint(&self, zone: u64) {
+        if let Some(f) = self.zone_flags.get(zone as usize) {
+            f.fetch_and(!ZONE_FLAG_FINISH_HINT, Relaxed);
+        }
+    }
+
+    /// Collect all currently-idle hardware-open SWR zones (`ZONE_OPEN && !OPEN && !RESETTING`)
+    /// within `[range_min, range_max.min(nbuckets))` that are writable and not marked
+    /// `ZONE_FLAG_FINISH_HINT`, ordered **fullest-first** (`wp_sub` descending, ties by lower
+    /// zone index) so allocations rapidly fill and close the fullest open zones rather than
+    /// leaving a long staircase of half-empty open zones.
+    #[inline(never)]
+    pub fn zoned_sub_open_candidates_in(&self, range_min: u64, range_max: u64, nbuckets: u64)
+        -> ArrayVec<u64, ZONED_OPEN_CANDIDATES_MAX>
+    {
+        let mut out = ArrayVec::<u64, ZONED_OPEN_CANDIDATES_MAX>::new();
+        if self.sub_buckets_per_zone <= 1 {
+            return out;
+        }
+        let s = self.sub_buckets_per_zone;
+        let max_b = range_max.min(nbuckets);
+        if range_min >= max_b {
+            return out;
+        }
+
+        // Key packed as `(wp_sub << 32) | (!zone_idx)` so higher key = fuller zone
+        // (tie-breaking on lower zone index).
+        let mut ranked = ArrayVec::<(u64, u64), ZONED_OPEN_CANDIDATES_MAX>::new();
+        let mut consider = |zone: u64| {
+            if zone < u64::from(self.nr_conv_zones) || zone >= u64::from(self.nr_zones) {
+                return;
+            }
+            if self.zone_unwritable(zone) || self.zone_finish_hint(zone) {
+                return;
+            }
+            let cur = self.zone_sub[zone as usize].load(Acquire);
+            if (cur & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) != SUB_STATE_ZONE_OPEN {
+                return;
+            }
+            let wp = cur & SUB_WP_MASK;
+            if wp >= s {
+                return;
+            }
+            let b = self.zone_first_bucket(zone) + u64::from(wp);
+            if b < range_min || b >= max_b {
+                return;
+            }
+            let score = (u64::from(wp) << 32) | u64::from(!(zone as u32));
+            if ranked.len() < ZONED_OPEN_CANDIDATES_MAX {
+                let _ = ranked.push((score, b));
+            } else if let Some((min_idx, &(min_score, _))) = ranked.iter().enumerate().min_by_key(|&(_, &(sc, _))| sc) {
+                if score > min_score {
+                    ranked[min_idx] = (score, b);
+                }
+            }
+        };
+
+        if self.open_zone_overflow.load(Acquire) == 0 {
+            for slot in &self.open_zone_slots {
+                let v = slot.load(Acquire);
+                if v != 0 {
+                    consider(u64::from(v - 1));
+                }
+            }
+        } else {
+            let min_zone = self.bucket_to_zone(range_min).max(u64::from(self.nr_conv_zones));
+            let max_zone = self.bucket_to_zone(max_b - 1).min(u64::from(self.nr_zones.saturating_sub(1)));
+            for zone in min_zone..=max_zone {
+                consider(zone);
+            }
+        }
+
+        // Insertion sort descending by score (N <= 64, typically <= 16)
+        for i in 1..ranked.len() {
+            let cur = ranked[i];
+            let mut j = i;
+            while j > 0 && ranked[j - 1].0 < cur.0 {
+                ranked[j] = ranked[j - 1];
+                j -= 1;
+            }
+            ranked[j] = cur;
+        }
+
+        for &(_, b) in ranked.iter() {
+            let _ = out.push(b);
+        }
+        out
+    }
+
+    /// Collect idle hardware-open SWR zones eligible for `ZONE_FINISH` reclaim,
+    /// prioritizing permanently unallocatable zones (`FINISH_HINT` or `unwritable`)
+    /// first, and (when `allow_finish_healthy` is true) ordering healthy idle zones
+    /// **fullest-first** (`wp_sub` descending) to minimize wasted zone padding.
+    #[inline(never)]
+    pub fn zoned_sub_reclaim_candidates(&self, allow_finish_healthy: bool)
+        -> ArrayVec<u32, ZONED_OPEN_CANDIDATES_MAX>
+    {
+        let mut out = ArrayVec::<u32, ZONED_OPEN_CANDIDATES_MAX>::new();
+        if self.sub_buckets_per_zone <= 1 {
+            return out;
+        }
+        let mut ranked = ArrayVec::<(u64, u32), ZONED_OPEN_CANDIDATES_MAX>::new();
+        let mut consider = |zone: u64| {
+            if zone < u64::from(self.nr_conv_zones) || zone >= u64::from(self.nr_zones) {
+                return;
+            }
+            let cur = self.zone_sub[zone as usize].load(Acquire);
+            if (cur & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) != SUB_STATE_ZONE_OPEN {
+                return;
+            }
+            let unalloc = self.zone_unwritable(zone) || self.zone_finish_hint(zone);
+            if !unalloc && !allow_finish_healthy {
+                return;
+            }
+            let wp = cur & SUB_WP_MASK;
+            let prio = if unalloc { 1u64 << 63 } else { 0 };
+            let score = prio | (u64::from(wp) << 32) | u64::from(!(zone as u32));
+            if ranked.len() < ZONED_OPEN_CANDIDATES_MAX {
+                let _ = ranked.push((score, zone as u32));
+            } else if let Some((min_idx, &(min_score, _))) = ranked.iter().enumerate().min_by_key(|&(_, &(sc, _))| sc) {
+                if score > min_score {
+                    ranked[min_idx] = (score, zone as u32);
+                }
+            }
+        };
+
+        if self.open_zone_overflow.load(Acquire) == 0 {
+            for slot in &self.open_zone_slots {
+                let v = slot.load(Acquire);
+                if v != 0 {
+                    consider(u64::from(v - 1));
+                }
+            }
+        } else {
+            for zone in u64::from(self.nr_conv_zones)..u64::from(self.nr_zones) {
+                consider(zone);
+            }
+        }
+
+        for i in 1..ranked.len() {
+            let cur = ranked[i];
+            let mut j = i;
+            while j > 0 && ranked[j - 1].0 < cur.0 {
+                ranked[j] = ranked[j - 1];
+                j -= 1;
+            }
+            ranked[j] = cur;
+        }
+
+        for &(_, zone) in ranked.iter() {
+            let _ = out.push(zone);
+        }
+        out
+    }
     #[inline]
     pub fn nr_conv_buckets(&self) -> u64 {
         u64::from(self.nr_conv_zones) * u64::from(self.sub_buckets_per_zone)
@@ -313,7 +531,10 @@ pub fn dev_zoned_init(fs: &Fs, ca: &Dev, bdev: &BlockDevice, sb: &Sb, err: &mut 
         effective_max_open,
         max_zone_append_sectors,
         open_zones: AtomicU32::new(hw_open_zones),
+        open_zone_seq: AtomicU32::new(0),
         open_zone_wait: EventCount::new(),
+        open_zone_slots: [const { AtomicU32::new(0) }; ZONED_OPEN_SLOTS],
+        open_zone_overflow: AtomicU32::new(0),
         zone_cap,
         zone_flags,
         zone_sub,
@@ -430,43 +651,44 @@ impl Dev {
         }
     }
 
+    #[inline]
+    fn zoned_open_zone_wake(&self, z: &DevZoned) {
+        z.bump_open_zone_seq();
+        z.open_zone_wait.wake();
+        self.fs().allocator.zoned_open_zone_events.wake();
+        self.fs().allocator.open_buckets_events.wake();
+        self.alloc_wake();
+    }
+
     pub fn zoned_open_zone_put(&self) {
         if let Some(z) = self.zoned() {
             z.open_zones.fetch_sub(1, Release);
-            z.open_zone_wait.wake();
-            self.fs().allocator.open_buckets_events.wake();
-            self.alloc_wake();
+            self.zoned_open_zone_wake(z);
+        }
+    }
+
+    pub fn zoned_mark_finish_hint(&self, b: u64) {
+        if let Some(z) = self.zoned() {
+            let zone = z.bucket_to_zone(b) as usize;
+            if let Some(f) = z.zone_flags.get(zone) {
+                f.fetch_or(ZONE_FLAG_FINISH_HINT, Relaxed);
+            }
         }
     }
 
     // ── Logical sub-bucket sequential zone state machine ────────────────
 
-    /// Fast-path packing: return the next sequential sub-bucket in an
-    /// ALREADY-OPEN physical SWR zone (`ZONE_OPEN && !SUB_OPEN && !RESETTING`)
-    /// so sequential writes pack tightly into one physical zone at a time.
-    pub fn zoned_sub_pick_open_bucket(&self) -> Option<u64> {
-        let z = self.zoned()?;
-        if z.sub_buckets_per_zone <= 1 {
-            return None;
-        }
-        let s = z.sub_buckets_per_zone;
+    /// Fast-path packing: return all eligible idle already-open SWR sub-bucket
+    /// candidates within `[range_min, range_max)`, ordered **fullest-first**
+    /// (`wp_sub` descending) so sequential writes rapidly complete and close
+    /// the fullest zones and never suffer head-of-line poisoning from a single
+    /// contended or unallocatable zone.
+    pub fn zoned_sub_open_candidates(&self, range_min: u64, range_max: u64)
+        -> ArrayVec<u64, ZONED_OPEN_CANDIDATES_MAX>
+    {
+        let Some(z) = self.zoned() else { return ArrayVec::new() };
         let nbuckets = self.mi.get().nbuckets.min(self.shrink_nbuckets_limit());
-        for zone in u64::from(z.nr_conv_zones)..u64::from(z.nr_zones) {
-            if z.zone_unwritable(zone) {
-                continue;
-            }
-            let cur = z.zone_sub[zone as usize].load(Acquire);
-            if (cur & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) == SUB_STATE_ZONE_OPEN {
-                let wp = cur & SUB_WP_MASK;
-                if wp < s {
-                    let b = z.zone_first_bucket(zone) + u64::from(wp);
-                    if b < nbuckets {
-                        return Some(b);
-                    }
-                }
-            }
-        }
-        None
+        z.zoned_sub_open_candidates_in(range_min, range_max, nbuckets)
     }
 
     /// True if logical bucket @b can currently be allocated (for non-zoned or
@@ -587,6 +809,7 @@ impl Dev {
             }
             let next = cur | SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN;
             if cell.compare_exchange_weak(cur, next, AcqRel, Acquire).is_ok() {
+                z.open_slot_insert(zone as u32);
                 return ZonedSubAcquire::Ok;
             }
             z.open_zones.fetch_sub(1, Release);
@@ -602,6 +825,11 @@ impl Dev {
         }
         let zone = z.bucket_to_zone(b) as usize;
         let cell = &z.zone_sub[zone];
+        let initial = cell.load(Acquire);
+        if (initial & SUB_WP_MASK) == 0 && (initial & SUB_STATE_ZONE_OPEN) != 0 {
+            z.open_slot_remove(zone as u32);
+            z.zone_clear_finish_hint(zone as u64);
+        }
         let released_zone = loop {
             let cur = cell.load(Acquire);
             let wp = cur & SUB_WP_MASK;
@@ -617,8 +845,7 @@ impl Dev {
         if released_zone {
             self.zoned_open_zone_put();
         } else {
-            self.fs().allocator.open_buckets_events.wake();
-            self.alloc_wake();
+            self.zoned_open_zone_wake(z);
         }
     }
 
@@ -639,12 +866,13 @@ impl Dev {
                 // Keep SUB_STATE_OPEN until async Finish completes
                 return true;
             }
+            z.open_slot_remove(zone as u32);
+            z.zone_clear_finish_hint(zone as u64);
             let prev = z.zone_sub[zone].swap(s, AcqRel);
             if (prev & SUB_STATE_ZONE_OPEN) != 0 {
                 self.zoned_open_zone_put();
             } else {
-                self.fs().allocator.open_buckets_events.wake();
-                self.alloc_wake();
+                self.zoned_open_zone_wake(z);
             }
             self.fs().zoned_maybe_auto_defrag(self);
             return false;
@@ -657,8 +885,7 @@ impl Dev {
                 break;
             }
         }
-        self.fs().allocator.open_buckets_events.wake();
-        self.alloc_wake();
+        self.zoned_open_zone_wake(z);
         false
     }
 
@@ -670,8 +897,20 @@ impl Dev {
             return;
         }
         let zone = z.bucket_to_zone(b) as usize;
-        let next_wp = (z.bucket_sub_idx(b) + 1).min(z.sub_buckets_per_zone);
+        let s = z.sub_buckets_per_zone;
+        let next_wp = (z.bucket_sub_idx(b) + 1).min(s);
         let cell = &z.zone_sub[zone];
+        if next_wp >= s {
+            z.open_slot_remove(zone as u32);
+            z.zone_clear_finish_hint(zone as u64);
+            let prev = cell.swap(s, AcqRel);
+            if (prev & SUB_STATE_ZONE_OPEN) != 0 {
+                self.zoned_open_zone_put();
+            } else {
+                self.zoned_open_zone_wake(z);
+            }
+            return;
+        }
         loop {
             let cur = cell.load(Acquire);
             let next = (cur & !(SUB_WP_MASK | SUB_STATE_OPEN)) | next_wp;
@@ -679,8 +918,7 @@ impl Dev {
                 break;
             }
         }
-        self.fs().allocator.open_buckets_events.wake();
-        self.alloc_wake();
+        self.zoned_open_zone_wake(z);
     }
 
     /// Complete `ZoneCloseAction::Finish` / `FinishQuarantine` for physical zone of @b.
@@ -691,12 +929,13 @@ impl Dev {
             return;
         }
         let zone = z.bucket_to_zone(b) as usize;
+        z.open_slot_remove(zone as u32);
+        z.zone_clear_finish_hint(zone as u64);
         let prev = z.zone_sub[zone].swap(z.sub_buckets_per_zone, AcqRel);
         if (prev & SUB_STATE_ZONE_OPEN) != 0 {
             self.zoned_open_zone_put();
         } else {
-            self.fs().allocator.open_buckets_events.wake();
-            self.alloc_wake();
+            self.zoned_open_zone_wake(z);
         }
     }
 
@@ -726,12 +965,13 @@ impl Dev {
         }
         let Some(cell) = z.zone_sub.get(zone as usize) else { return };
         if ok {
+            z.open_slot_remove(zone as u32);
+            z.zone_clear_finish_hint(zone);
             let prev = cell.swap(0, AcqRel);
             if (prev & SUB_STATE_ZONE_OPEN) != 0 {
                 self.zoned_open_zone_put();
             } else {
-                self.fs().allocator.open_buckets_events.wake();
-                self.alloc_wake();
+                self.zoned_open_zone_wake(z);
             }
         } else {
             cell.fetch_and(!SUB_STATE_RESETTING, AcqRel);
@@ -776,6 +1016,8 @@ impl Dev {
                 false
             }
         };
+        z.open_slot_remove(zone as u32);
+        z.zone_clear_finish_hint(zone);
         let prev = cell.swap(z.sub_buckets_per_zone, AcqRel);
         if (prev & SUB_STATE_ZONE_OPEN) != 0 {
             self.zoned_open_zone_put();
@@ -784,8 +1026,11 @@ impl Dev {
     }
 
     /// Finish one idle hardware-open physical zone (`ZONE_OPEN && !SUB_OPEN`)
-    /// to free a hardware `open_zones` slot when hitting `effective_max_open`.
-    pub fn zoned_sub_reclaim_idle_open_zone(&self) -> bool {
+    /// to free a hardware `open_zones` slot. Permanently unallocatable zones
+    /// (`ZONE_FLAG_FINISH_HINT` or unwritable) are always prioritized first;
+    /// when `allow_finish_healthy` is true, healthy idle zones are reclaimed
+    /// **fullest-first** (`wp_sub` descending) to minimize wasted zone padding.
+    pub fn zoned_sub_reclaim_idle_open_zone(&self, allow_finish_healthy: bool) -> bool {
         let fs = self.fs();
         if fs.opts().nochanges.get() {
             return false;
@@ -798,7 +1043,9 @@ impl Dev {
             return false;
         };
         let s = z.sub_buckets_per_zone;
-        for zone in u64::from(z.nr_conv_zones)..u64::from(z.nr_zones) {
+        let candidates = z.zoned_sub_reclaim_candidates(allow_finish_healthy);
+        for zone_u32 in candidates {
+            let zone = u64::from(zone_u32);
             let cell = &z.zone_sub[zone as usize];
             let cur = cell.load(Acquire);
             if (cur & (SUB_STATE_OPEN | SUB_STATE_ZONE_OPEN | SUB_STATE_RESETTING)) != SUB_STATE_ZONE_OPEN {
@@ -821,6 +1068,8 @@ impl Dev {
                     });
                 }
             }
+            z.open_slot_remove(zone_u32);
+            z.zone_clear_finish_hint(zone);
             let prev = cell.swap(s, AcqRel);
             if (prev & SUB_STATE_ZONE_OPEN) != 0 {
                 self.zoned_open_zone_put();
@@ -1033,6 +1282,8 @@ fn zoned_finish_open_sub_zones(ca: &Dev) {
                 }
             }
         }
+        z.open_slot_remove(zone as u32);
+        z.zone_clear_finish_hint(zone);
         let prev = cell.swap(s, AcqRel);
         if (prev & SUB_STATE_ZONE_OPEN) != 0 {
             ca.zoned_open_zone_put();
@@ -1472,5 +1723,146 @@ impl crate::os::debugfs::DebugFile for ZonedZones {
             }).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod zoned_packing_tests {
+    use super::*;
+
+    fn make_test_zoned(nr_zones: u32, nr_conv: u32, sub_per_zone: u32) -> DevZoned {
+        let mut zone_cap = Vec::new();
+        let mut zone_flags = Vec::new();
+        let mut zone_sub = Vec::new();
+        let _ = zone_cap.reserve(nr_zones as usize);
+        let _ = zone_flags.reserve(nr_zones as usize);
+        let _ = zone_sub.reserve(nr_zones as usize);
+        for z in 0..nr_zones {
+            let _ = zone_cap.push(524288);
+            let _ = zone_flags.push(AtomicU8::new(if z < nr_conv { ZONE_FLAG_CONV } else { 0 }));
+            let _ = zone_sub.push(AtomicU32::new(0));
+        }
+        DevZoned {
+            zone_sectors: 524288,
+            sub_buckets_per_zone: sub_per_zone,
+            nr_zones,
+            nr_conv_zones: nr_conv,
+            max_open_zones: 64,
+            max_active_zones: 128,
+            effective_max_open: 64,
+            max_zone_append_sectors: 1024,
+            open_zones: AtomicU32::new(0),
+            open_zone_seq: AtomicU32::new(0),
+            open_zone_wait: EventCount::new(),
+            open_zone_slots: [const { AtomicU32::new(0) }; ZONED_OPEN_SLOTS],
+            open_zone_overflow: AtomicU32::new(0),
+            zone_cap,
+            zone_flags,
+            zone_sub,
+        }
+    }
+
+    fn mark_idle_open(dz: &DevZoned, zone: u32, wp: u32) {
+        dz.zone_sub[zone as usize].store(SUB_STATE_ZONE_OPEN | (wp & SUB_WP_MASK), Release);
+        dz.open_slot_insert(zone);
+        dz.open_zones.fetch_add(1, AcqRel);
+    }
+
+    #[test]
+    fn candidates_fullest_first_and_tiebreak_lower_zone() {
+        let dz = make_test_zoned(64, 2, 128);
+        let nbuckets = 64u64 * 128;
+
+        // Open zones out of order with varying fill levels (staircase)
+        mark_idle_open(&dz, 10, 5);
+        mark_idle_open(&dz, 20, 120);
+        mark_idle_open(&dz, 15, 64);
+        mark_idle_open(&dz, 30, 120); // tie with zone 20 -> zone 20 wins
+        mark_idle_open(&dz, 5, 1);
+
+        let cands = dz.zoned_sub_open_candidates_in(2 * 128, nbuckets, nbuckets);
+        assert_eq!(cands.len(), 5);
+        assert_eq!(cands[0], 20 * 128 + 120);
+        assert_eq!(cands[1], 30 * 128 + 120);
+        assert_eq!(cands[2], 15 * 128 + 64);
+        assert_eq!(cands[3], 10 * 128 + 5);
+        assert_eq!(cands[4], 5 * 128 + 1);
+    }
+
+    #[test]
+    fn head_of_line_poisoning_bypass_and_reclaim_priority() {
+        let dz = make_test_zoned(64, 2, 128);
+        let nbuckets = 64u64 * 128;
+
+        // Zone 3 (lowest index, fullest) is poisoned with FINISH_HINT
+        mark_idle_open(&dz, 3, 125);
+        dz.zone_flags[3].fetch_or(ZONE_FLAG_FINISH_HINT, Relaxed);
+
+        // Zone 4 is quarantined
+        mark_idle_open(&dz, 4, 110);
+        dz.zone_flags[4].fetch_or(ZONE_FLAG_QUARANTINE, Relaxed);
+
+        // Zone 5 is actively writing (SUB_STATE_OPEN)
+        dz.zone_sub[5].store(SUB_STATE_ZONE_OPEN | SUB_STATE_OPEN | 100, Release);
+        dz.open_slot_insert(5);
+
+        // Zone 8 and 12 are healthy idle open zones
+        mark_idle_open(&dz, 8, 20);
+        mark_idle_open(&dz, 12, 90);
+
+        // Allocation candidates must skip poisoned/quarantined/busy zones and return 12 then 8
+        let cands = dz.zoned_sub_open_candidates_in(2 * 128, nbuckets, nbuckets);
+        assert_eq!(cands.as_slice(), &[12 * 128 + 90, 8 * 128 + 20]);
+
+        // Reclaim with allow_finish_healthy=false returns ONLY unallocatable zones (3 then 4)
+        let r_unalloc = dz.zoned_sub_reclaim_candidates(false);
+        assert_eq!(r_unalloc.as_slice(), &[3, 4]);
+
+        // Reclaim with allow_finish_healthy=true returns unallocatable first, then fullest healthy (12 then 8)
+        let r_all = dz.zoned_sub_reclaim_candidates(true);
+        assert_eq!(r_all.as_slice(), &[3, 4, 12, 8]);
+    }
+
+    #[test]
+    fn range_and_shrink_limit_respected() {
+        let dz = make_test_zoned(32, 2, 128);
+        mark_idle_open(&dz, 5, 50);
+        mark_idle_open(&dz, 10, 100);
+        mark_idle_open(&dz, 20, 120);
+
+        // Shrink limit cuts off zone 20; range_min cuts off zone 5
+        let cands = dz.zoned_sub_open_candidates_in(6 * 128, 32 * 128, 15 * 128);
+        assert_eq!(cands.as_slice(), &[10 * 128 + 100]);
+    }
+
+    #[test]
+    fn open_slot_table_overflow_fallback_and_cleanup() {
+        let dz = make_test_zoned(200, 2, 128);
+        let nbuckets = 200u64 * 128;
+
+        // Open 140 zones (> ZONED_OPEN_SLOTS = 128) to exercise overflow fallback
+        for z in 2..142u32 {
+            let wp = (z - 1).min(127);
+            mark_idle_open(&dz, z, wp);
+        }
+        assert!(dz.open_zone_overflow.load(Acquire) > 0);
+
+        // Fullest candidate must still be found via overflow fallback scan
+        let cands = dz.zoned_sub_open_candidates_in(2 * 128, nbuckets, nbuckets);
+        assert_eq!(cands.len(), ZONED_OPEN_CANDIDATES_MAX);
+        // Zones 128..=141 all have wp=127, lowest zone index 128 wins tie-break
+        assert_eq!(cands[0], 128 * 128 + 127);
+
+        // Remove all zones and verify overflow returns cleanly to 0
+        for z in 2..142u32 {
+            dz.open_slot_remove(z);
+            dz.zone_sub[z as usize].store(128, Release);
+        }
+        assert_eq!(dz.open_zone_overflow.load(Acquire), 0);
+        assert!(dz.zoned_sub_open_candidates_in(2 * 128, nbuckets, nbuckets).is_empty());
+
+        let s0 = dz.open_zone_seq.load(Acquire);
+        dz.bump_open_zone_seq();
+        assert_eq!(dz.open_zone_seq.load(Acquire), s0.wrapping_add(1));
     }
 }

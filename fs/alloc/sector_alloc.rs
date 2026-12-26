@@ -283,17 +283,27 @@ impl<'f> TransAttempt<'_, 'f> {
                     g.ptrs = req.ptrs.take();
                     drop(g);
 
-                    let open_blocked = e.matches(Errcode::open_bucket_alloc_blocked) ||
-                        e.matches(Errcode::open_buckets_empty);
+                    // Only reclaim/shrink on blocking requests: non-blocking
+                    // probes (e.g. InteriorUpdate::reserve()'s initial AllocWait::Never
+                    // pass) must return open_buckets_empty with btree locks intact so
+                    // the caller can transition cleanly to its blocking wait loop
+                    // without triggering a trans_restart_relock spin storm.
+                    let open_blocked = e.matches(Errcode::open_bucket_alloc_blocked) &&
+                        req.may_wait() && !req.flags.contains(WriteFlags::alloc_nowait);
                     if open_blocked {
                         let shrunk = fs.try_decrease_writepoints(self, write_points_nr);
-                        let reclaimed = if fs.feature(crate::format::SbFeature::zoned) {
-                            self.unlock();
-                            fs.zoned_reclaim_open_zone(req.wp)
+                        // Sync callers perform zoned reclaim & sleep in wait_on_allocator()
+                        // (with SRCU properly managed); Async callers (data::write) do not
+                        // call wait_on_allocator() and hold no locked btree paths here.
+                        let reclaimed = if matches!(req.wait, crate::alloc::foreground::AllocWait::Async(_)) &&
+                                           req.zoned_wait_dev().is_some() {
+                            self.unlock_long();
+                            fs.zoned_reclaim_open_zone(req.wp, req.zoned_wait_dev(), false)
                         } else {
                             false
                         };
                         if shrunk || reclaimed {
+                            fs.allocator.zoned_open_zone_events.wake();
                             fs.allocator.open_buckets_events.wake();
                             fs.alloc_waiters_unpark();
                             continue;

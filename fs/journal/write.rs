@@ -846,6 +846,10 @@ fn write_done(w: &JournalBuf, written: Written) {
         fs.do_discards_async();
     }
 
+    if done.flushed_seq_ondisk_moved && fs.feature(crate::format::SbFeature::zoned) {
+        fs.allocator.zoned_open_zone_events.wake();
+    }
+
     if done.any {
         fs.replicas_kill_dead(j.lock.flushed_seq_ondisk.get());
     }
@@ -854,8 +858,9 @@ fn write_done(w: &JournalBuf, written: Written) {
 }
 
 struct Completed {
-    any:                   bool,
-    last_seq_ondisk_moved: bool,
+    any:                      bool,
+    last_seq_ondisk_moved:    bool,
+    flushed_seq_ondisk_moved: bool,
 }
 
 /*
@@ -870,7 +875,7 @@ fn complete_writes<'a>(j: &'a Journal, mut g: JournalGuard<'a>, pins: &PinsRead<
 {
     let fs = j.fs();
     let mut replicas_refs = ReplicasRefs::new();
-    let mut done = Completed { any: false, last_seq_ondisk_moved: false };
+    let mut done = Completed { any: false, last_seq_ondisk_moved: false, flushed_seq_ondisk_moved: false };
 
     loop {
         let seq = last_uncompleted_write_seq(j, &g, seq_wrote);
@@ -917,6 +922,7 @@ fn complete_writes<'a>(j: &'a Journal, mut g: JournalGuard<'a>, pins: &PinsRead<
             let p = g.published();
             p.flushed_seq_ondisk.set(seq);
             p.rewind_seq_ondisk.set(rewind_limit);
+            done.flushed_seq_ondisk_moved = true;
         }
 
         if empty {

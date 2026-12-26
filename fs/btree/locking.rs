@@ -1181,6 +1181,14 @@ impl BtreeTrans<'_> {
      * the next call (after the caller's natural retry) we'll be in the
      * elapsed >= HZ branch and drop SRCU here.
      */
+    /// Drop SRCU if it has been held for at least `HZ` (1 second), preventing
+    /// tight allocator wakeup loops from pinning memory reclaim.
+    pub(crate) fn srcu_check_drop(&self, paths: &mut Paths<'_>) {
+        if self.srcu_held() && jiffies().wrapping_sub(self.srcu_lock_time.get()) >= HZ {
+            self.unlock_long_from(paths, crate::ret_ip!());
+        }
+    }
+
     /// None for no cap: SRCU isn't held, or it's just been dropped.
     fn srcu_wait_budget(&self, paths: &mut Paths<'_>) -> Option<usize> {
         if !self.srcu_held() {

@@ -30,7 +30,7 @@
 //! counter snapshot saying whether a wake was for it - or bails, committing
 //! the copies it has, when waiting won't help: alloc_should_bail().
 
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::Ordering::{Acquire, Relaxed};
 use crate::alloc::background::{alloc_to_v4, FREESPACE_GENBITS_NR, FREESPACE_GENBITS_SHIFT};
 use crate::alloc::check::{check_freespace_key, FreespaceCheck};
 use crate::alloc::foreground::AllocBtreeBitmap::{BTREE_BITMAP_ANY, BTREE_BITMAP_NO,
@@ -468,9 +468,13 @@ impl TransAttempt<'_, '_> {
         Ok(best)
     }
 
-    /// Fast-path for logical sub-bucket zoned devices: continue packing into an
-    /// already-open physical SWR zone (`ZONE_OPEN && !SUB_OPEN`) before opening
-    /// a new physical zone.
+    /// Fast-path for logical sub-bucket zoned devices: iterate all eligible
+    /// idle already-open physical SWR zones (`ZONE_OPEN && !SUB_OPEN`),
+    /// fullest-first (`wp_sub` descending), before opening a new physical zone.
+    ///
+    /// Trying every candidate prevents both concurrent-race fallthrough into
+    /// fresh zones and head-of-line poisoning when a single open zone's `wp`
+    /// sub-bucket is temporarily or permanently unallocatable.
     fn bucket_alloc_zoned_open_sub(&self, ca: &Dev, req: &mut AllocRequest)
         -> Result<Option<OpenBucket>, BchError>
     {
@@ -479,17 +483,45 @@ impl TransAttempt<'_, '_> {
            (req.data_type == DataType::btree && (!ca.zoned_btree_uses_swr() || self.fs().flags.get(crate::fs::FsFlag::going_ro))) {
             return Ok(None);
         }
-        let Some(b) = ca.zoned_sub_pick_open_bucket() else { return Ok(None) };
+        let (range_min, range_max) = ca.alloc_bucket_range(req.data_type);
+        if range_min >= range_max {
+            return Ok(None);
+        }
+        let candidates = ca.zoned_sub_open_candidates(range_min, range_max);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
         let fs = self.fs();
-        let p = pos(ca.dev_idx.into(), b);
-        let mut citer = BtreeIter::new(self, Btree::alloc, p,
-            BtreeIterFlags::CACHED | BtreeIterFlags::NOPRESERVE | BtreeIterFlags::COMMITTED);
-        let Some(k) = citer.peek_slot(self)? else { return Ok(None) };
-        let a = alloc_to_v4(k);
-        if a.data_type() == DataType::free &&
-           fs.may_alloc_bucket(req, p) &&
-           fs.may_alloc_bucket_journal_seq(req, a.journal_seq_empty) {
-            return fs.try_alloc_bucket(ca, req, b, a.generation);
+        for b in candidates {
+            let p = pos(ca.dev_idx.into(), b);
+            if !fs.may_alloc_bucket(req, p) {
+                continue;
+            }
+            let mut citer = BtreeIter::new(self, Btree::alloc, p,
+                BtreeIterFlags::CACHED | BtreeIterFlags::NOPRESERVE | BtreeIterFlags::COMMITTED);
+            let Some(k) = citer.peek_slot(self)? else { continue };
+            let a = alloc_to_v4(k);
+            if a.data_type() != DataType::free {
+                // Only mark for idle-reclaim finish if wp_sub has not moved on
+                // (a concurrent writer may have just filled and advanced past `b`).
+                if ca.zoned_can_alloc_bucket(b) {
+                    ca.zoned_mark_finish_hint(b);
+                }
+                continue;
+            }
+            if ca.bucket_nouse(b) {
+                req.counters.skipped_nouse += 1;
+                if ca.zoned_can_alloc_bucket(b) {
+                    ca.zoned_mark_finish_hint(b);
+                }
+                continue;
+            }
+            if !fs.may_alloc_bucket_journal_seq(req, a.journal_seq_empty) {
+                continue;
+            }
+            if let Some(ob) = fs.try_alloc_bucket(ca, req, b, a.generation)? {
+                return Ok(Some(ob));
+            }
         }
         Ok(None)
     }
@@ -540,9 +572,13 @@ impl TransAttempt<'_, '_> {
             false => BTREE_BITMAP_NO,
         };
         req.counters = Default::default();
+        req.set_zoned_wait_dev(None);
+        req.zoned_wait_seq = 0;
+        req.zoned_wait_journal_seq = 0;
 
         let (ret, wake_counter_snapshot, avail) = loop {
             let wake_counter_snapshot = ca.alloc_wake_counter.load(Relaxed) as u32;
+            req.zoned_seq_snapshot = ca.zoned().map_or(0, |z| z.open_zone_seq.load(Acquire));
             ca.usage_read_fast_into(&mut req.usage);
             let avail = ca.free_buckets_at(&req.usage, req.watermark);
 
