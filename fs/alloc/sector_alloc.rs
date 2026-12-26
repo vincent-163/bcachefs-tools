@@ -287,7 +287,12 @@ impl<'f> TransAttempt<'_, 'f> {
                         e.matches(Errcode::open_buckets_empty);
                     if open_blocked {
                         let shrunk = fs.try_decrease_writepoints(self, write_points_nr);
-                        let reclaimed = fs.zoned_reclaim_open_zone(req.wp);
+                        let reclaimed = if fs.feature(crate::format::SbFeature::zoned) {
+                            self.unlock();
+                            fs.zoned_reclaim_open_zone(req.wp)
+                        } else {
+                            false
+                        };
                         if shrunk || reclaimed {
                             fs.allocator.open_buckets_events.wake();
                             fs.alloc_waiters_unpark();

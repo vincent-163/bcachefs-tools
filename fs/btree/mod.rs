@@ -149,6 +149,13 @@ pub struct FsBtree {
     #[late(Workqueue::new(c"bcachefs_wb_flush_shard", WqFlags::UNBOUND | WqFlags::MEM_RECLAIM, 0), ENOMEM_fs_other_alloc)]
     pub write_buffer_shard_wq: Late<Workqueue, StateLock>,
     /*
+     * Bounded workqueue for zoned SWR CoW btree node rewrites: keeping at most
+     * 4 concurrent rewrites prevents btree flush bursts from fanning out across
+     * dozens of physical SWR zones and exhausting hardware max_open_zones.
+     */
+    #[late(Workqueue::new(c"bcachefs_swr_rewrite", WqFlags::UNBOUND | WqFlags::MEM_RECLAIM, 4), ENOMEM_fs_other_alloc)]
+    pub swr_rewrite_wq: Late<Workqueue, StateLock>,
+    /*
      * Sync flushers (btree_write_buffer_flush_seq) wake the per-btree
      * flush_works and then wait here for the worker to drain pins past
      * their target seq. Waked from the flush worker after drain and from

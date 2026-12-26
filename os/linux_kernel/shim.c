@@ -495,6 +495,63 @@ int bch2_blkdev_zero_pad(struct block_device *bdev, u64 sector, u64 nr_sectors)
 {
 	if (!nr_sectors)
 		return 0;
+
+#ifdef CONFIG_BLK_DEV_ZONED
+	if (bdev_is_zoned(bdev)) {
+		u64 zone_sectors = bdev_zone_sectors(bdev);
+		u32 max_append = bdev_max_zone_append_sectors(bdev);
+
+		/*
+		 * Use native REQ_OP_ZONE_APPEND when supported so we never mix
+		 * regular REQ_OP_WRITE/WRITE_ZEROES (which allocate a zone
+		 * write plug) with native ZONE_APPEND on the same SWR zone.
+		 */
+		if (zone_sectors && max_append) {
+			u64 zone_start = sector - (sector % zone_sectors);
+			u64 rem = nr_sectors;
+
+			while (rem) {
+				u32 chunk_sectors = (u32)min_t(u64, rem, max_append);
+				u32 max_bio_sectors = (u32)BIO_MAX_VECS * (PAGE_SIZE >> SECTOR_SHIFT);
+				struct bio *bio;
+				u32 left_bytes;
+				int ret;
+
+				if (chunk_sectors > max_bio_sectors)
+					chunk_sectors = max_bio_sectors;
+
+				left_bytes = chunk_sectors << SECTOR_SHIFT;
+				bio = bio_alloc(bdev,
+						DIV_ROUND_UP(left_bytes, PAGE_SIZE),
+						REQ_OP_ZONE_APPEND, GFP_NOIO);
+				bio->bi_iter.bi_sector = zone_start;
+
+				while (left_bytes) {
+					unsigned int len = min_t(u32, left_bytes, PAGE_SIZE);
+
+					if (bio_add_page(bio, ZERO_PAGE(0), len, 0) != len)
+						break;
+					left_bytes -= len;
+				}
+
+				if (unlikely(bio->bi_iter.bi_size == 0)) {
+					bio_put(bio);
+					return -EIO;
+				}
+
+				chunk_sectors = bio->bi_iter.bi_size >> SECTOR_SHIFT;
+				ret = submit_bio_wait(bio);
+				bio_put(bio);
+				if (ret)
+					return ret;
+
+				rem -= chunk_sectors;
+			}
+			return 0;
+		}
+	}
+#endif
+
 	return blkdev_issue_zeroout(bdev, sector, nr_sectors, GFP_NOIO,
 				    BLKDEV_ZERO_NOUNMAP);
 }

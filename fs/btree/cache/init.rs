@@ -120,6 +120,9 @@ impl PlacedDrop for FsBtreeCache {
          * walks below can rely on trylock succeeding without racing with
          * still-finishing post-write work.
          */
+        if fs.btree.swr_rewrite_wq.is_made() {
+            fs.btree.swr_rewrite_wq.drain();
+        }
         if fs.btree.write_complete_wq.is_made() {
             fs.btree.write_complete_wq.drain();
         }

@@ -748,6 +748,29 @@ impl Fs {
 
 // ── Opening and closing ──────────────────────────────────────────────────
 
+/// Per-watermark hardware open-zone budget on zoned devices, mirroring
+/// `open_buckets_reserved()`: lower watermarks leave dedicated open-zone slots
+/// for higher-priority reclaim and especially the single-threaded
+/// `Watermark::interior_updates` completion path so allocator/btree completion
+/// can never deadlock on `effective_max_open`.
+pub(crate) fn zoned_open_zones_limit(effective_max_open: u32, watermark: Watermark) -> u32 {
+    use self::Watermark as w;
+    if effective_max_open == 0 {
+        return 0;
+    }
+    if effective_max_open <= 1 {
+        return 1;
+    }
+    let reserved = match watermark {
+        w::interior_updates        => 0,
+        w::reclaim                 => (effective_max_open / 8).clamp(1, 8),
+        w::btree | w::btree_copygc => (effective_max_open / 6).clamp(1, 12),
+        w::copygc                  => (effective_max_open / 4).clamp(1, 16),
+        _                          => (effective_max_open / 3).clamp(1, 24),
+    };
+    effective_max_open.saturating_sub(reserved).max(1)
+}
+
 /// The open buckets kept back from allocations at @watermark: more, the lower
 /// it is, so what frees open buckets can still get them.
 pub(crate) fn open_buckets_reserved(watermark: Watermark) -> u32 {
@@ -815,13 +838,7 @@ impl Fs {
         // per-zone sequential sub-bucket exclusivity for SWR zones
         let is_swr = ca.is_swr_bucket(bucket);
         if is_swr && let Some(z) = ca.zoned() {
-            let limit = if z.effective_max_open == 0 {
-                0
-            } else if req.watermark >= Watermark::copygc || z.effective_max_open <= 1 {
-                z.effective_max_open
-            } else {
-                z.effective_max_open - 1
-            };
+            let limit = zoned_open_zones_limit(z.effective_max_open, req.watermark);
 
             if z.sub_buckets_per_zone > 1 {
                 match ca.zoned_sub_acquire(bucket, limit) {
@@ -843,8 +860,7 @@ impl Fs {
                         let blocked = req.block_on(self, Blocked::OpenBuckets);
                         drop(g);
                         drop(evicted);
-                        if ca.zoned_sub_reclaim_idle_open_zone() ||
-                           (limit != 0 && z.open_zones.load(core::sync::atomic::Ordering::Acquire) < limit) {
+                        if limit != 0 && z.open_zones.load(core::sync::atomic::Ordering::Acquire) < limit {
                             self.allocator.open_buckets_events.wake();
                         }
                         self.event_inc(crate::debug::trace::events::zoned_open_zone_wait);
@@ -1436,6 +1452,15 @@ impl TransAttempt<'_, '_> {
 
         self.unlock();
 
+        // Perform synchronous zoned idle-zone finish only after releasing all
+        // btree and SRCU locks so slow zone finishes never hold trans locks.
+        if matches!(on, Blocked::OpenBuckets) && fs.feature(crate::format::SbFeature::zoned) {
+            if fs.zoned_reclaim_open_zone(req.wp) {
+                fs.allocator.open_buckets_events.wake();
+                return;
+            }
+        }
+
         let timeout = fs.opts.allocator_stuck_timeout.get() as isize * HZ as isize;
         if timeout > 0 {
             if self.wait_until_timeout(ev, || retry(req), timeout).is_some() {
@@ -1633,4 +1658,36 @@ impl Fs {
 /// @dev's @bucket's slot in the open buckets' hash.
 fn open_bucket_hash(dev: u32, bucket: u64) -> usize {
     hash_64(Fold::of(&(dev, bucket)), OPEN_BUCKETS_COUNT.ilog2()) as usize
+}
+
+#[cfg(test)]
+mod zoned_budget_tests {
+    use super::{zoned_open_zones_limit, Watermark};
+
+    #[test]
+    fn zoned_open_zones_limit_monotonic_and_reserves_interior_updates() {
+        assert_eq!(zoned_open_zones_limit(0, Watermark::normal), 0);
+        assert_eq!(zoned_open_zones_limit(1, Watermark::normal), 1);
+
+        for max in [2u32, 4, 8, 14, 32, 64, 128] {
+            let l_normal = zoned_open_zones_limit(max, Watermark::normal);
+            let l_copygc = zoned_open_zones_limit(max, Watermark::copygc);
+            let l_btree = zoned_open_zones_limit(max, Watermark::btree);
+            let l_reclaim = zoned_open_zones_limit(max, Watermark::reclaim);
+            let l_interior = zoned_open_zones_limit(max, Watermark::interior_updates);
+
+            assert!(l_normal >= 1);
+            assert!(l_normal <= l_copygc);
+            assert!(l_copygc <= l_btree);
+            assert!(l_btree <= l_reclaim);
+            assert!(l_reclaim < l_interior, "max={max}: reclaim ({l_reclaim}) must leave room for interior_updates ({l_interior})");
+            assert_eq!(l_interior, max);
+        }
+
+        assert_eq!(zoned_open_zones_limit(64, Watermark::normal), 43);
+        assert_eq!(zoned_open_zones_limit(64, Watermark::copygc), 48);
+        assert_eq!(zoned_open_zones_limit(64, Watermark::btree), 54);
+        assert_eq!(zoned_open_zones_limit(64, Watermark::reclaim), 56);
+        assert_eq!(zoned_open_zones_limit(64, Watermark::interior_updates), 64);
+    }
 }

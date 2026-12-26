@@ -218,6 +218,7 @@ pub fn dev_zoned_init(fs: &Fs, ca: &Dev, bdev: &BlockDevice, sb: &Sb, err: &mut 
 
     let mut nr_conv_zones: u32 = 0;
     let mut saw_non_conv = false;
+    let mut preexisting_open: Vec<(u32, u64)> = Vec::new();
     blkdev::report_zones(bdev, 0, nr_zones, |z, idx| {
         let i = idx as usize;
         if i < cap_len {
@@ -230,6 +231,9 @@ pub fn dev_zoned_init(fs: &Fs, ca: &Dev, bdev: &BlockDevice, sb: &Sb, err: &mut 
                 }
             } else {
                 saw_non_conv = true;
+                if z.cond.is_open_or_closed() {
+                    let _ = preexisting_open.push((idx, z.start));
+                }
             }
             if z.cond.is_offline() {
                 f |= ZONE_FLAG_OFFLINE;
@@ -263,6 +267,37 @@ pub fn dev_zoned_init(fs: &Fs, ca: &Dev, bdev: &BlockDevice, sb: &Sb, err: &mut 
         }
     }
 
+    // Close any pre-existing hardware open/closed SWR zones left behind by a
+    // prior unclean shutdown before journal replay allocates new SWR zones,
+    // preventing BLK_STS_ZONE_OPEN_RESOURCE errors prior to fs_zoned_reconcile().
+    // ZONE_FINISH never alters already-written data (0..wp), and fs_zoned_reconcile()
+    // still resets any all-free full zones back to EMPTY afterwards.
+    let mut hw_open_zones: u32 = 0;
+    if !preexisting_open.is_empty() {
+        if !fs.opts().read_only.get() && !fs.opts().nochanges.get() {
+            let mut finished: u32 = 0;
+            for &(zone, start) in &preexisting_open {
+                match blkdev::zone_mgmt(bdev, ZoneMgmtOp::Finish, start, zone_sectors) {
+                    Ok(()) => finished += 1,
+                    Err(e) => {
+                        hw_open_zones += 1;
+                        if let Some(f) = zone_flags.get(zone as usize) {
+                            f.fetch_or(ZONE_FLAG_QUARANTINE, Relaxed);
+                        }
+                        fs.log().warn(message!(
+                            "zoned device {ca}: failed to finish pre-existing open/closed zone {zone} at sector {start}: {e}"));
+                    }
+                }
+            }
+            if finished != 0 {
+                fs.log().info(message!(
+                    "zoned device {ca}: finished {finished} pre-existing open/closed SWR zone(s) from prior unclean shutdown"));
+            }
+        } else {
+            hw_open_zones = preexisting_open.len() as u32;
+        }
+    }
+
     let max_open_zones = blkdev::max_open_zones(bdev);
     let max_active_zones = blkdev::max_active_zones(bdev);
     let effective_max_open = min_non_zero(max_open_zones, max_active_zones);
@@ -277,7 +312,7 @@ pub fn dev_zoned_init(fs: &Fs, ca: &Dev, bdev: &BlockDevice, sb: &Sb, err: &mut 
         max_active_zones,
         effective_max_open,
         max_zone_append_sectors,
-        open_zones: AtomicU32::new(0),
+        open_zones: AtomicU32::new(hw_open_zones),
         open_zone_wait: EventCount::new(),
         zone_cap,
         zone_flags,

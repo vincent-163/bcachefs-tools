@@ -218,7 +218,7 @@ fn swr_rewrite_node(t: &TransAttempt<'_, '_>, b: &BtreeNode) -> Result<(), BchEr
         node,
         TargetEncoded::NONE,
         CommitOpts::new()
-            .watermark(Watermark::interior_updates)
+            .watermark(Watermark::reclaim)
             .flags(CommitFlags::JOURNAL_RECLAIM | CommitFlags::NO_ENOSPC | CommitFlags::NO_CHECK_RW),
         WriteFlags::empty(),
     )
@@ -586,10 +586,11 @@ fn start_swr_rewrite(fs: &Fs, fs_ref: BackRef<Fs>, b: LockedNode<'_, BtreeNode>,
     }.expect("a node write's box: its pool waits for an element");
 
     let b = unsafe { BackRef::new(b.node()) };
-    // Run SWR CoW rewrite on an unbound workqueue separate from write_complete_wq
-    // so rewrites waiting on allocator/interior updates can never starve btree
-    // write completions that release OpenBucket / open_zones pins.
-    slot.start_held(fs_ref, |fs| Spawn::Queue(&fs.btree.write_buffer_shard_wq), fs.tasks(),
+    // Run SWR CoW rewrite on a dedicated bounded workqueue (`max_active = 4`)
+    // separate from write_complete_wq so rewrites waiting on allocator/interior
+    // updates can never starve btree write completions or fan out across all
+    // hardware open zones during dirty btree flush bursts.
+    slot.start_held(fs_ref, |fs| Spawn::Queue(&fs.btree.swr_rewrite_wq), fs.tasks(),
                     Start(b, None, key, 0, shard_cpu, start_time));
 }
 
