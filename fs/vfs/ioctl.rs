@@ -32,10 +32,10 @@ use crate::bcachefs_ioctl::{CommitTmpfileFlags, ExtentDiffFlags, IoctlCommitTmpf
     BCH_IOCTL_SUBVOLUME_CREATE, BCH_IOCTL_SUBVOLUME_CREATE_v2, BCH_IOCTL_SUBVOLUME_DESTROY,
     BCH_IOCTL_SUBVOLUME_DESTROY_v2, BCH_IOCTL_SUBVOLUME_LIST, BCH_IOCTL_SUBVOLUME_TO_PATH,
     BCHFS_IOC_CLEAR_DAMAGE, BCHFS_IOC_COMMIT_TMPFILE, BCHFS_IOC_EXTENT_DIFF,
-    BCHFS_IOC_GET_CHANGE_COOKIE, BCHFS_IOC_GET_DAMAGE, BCHFS_IOC_PREAD_RAW,
-    BCHFS_IOC_PROPAGATE_REFLINK_P_OPTS, BCHFS_IOC_READDIR_FLAGS, BCHFS_IOC_REINHERIT_ATTRS,
-    BCHFS_IOC_SET_REFLINK_P_MAY_UPDATE_OPTS, BCHFS_IOC_SUBVOL_DIFF, BCHFS_IOC_UNPOISON,
-    FS_IOC_GOINGDOWN};
+    BCHFS_IOC_GET_CHANGE_COOKIE, BCHFS_IOC_GET_DAMAGE, BCHFS_IOC_JOURNAL_CHANGES,
+    BCHFS_IOC_PREAD_RAW, BCHFS_IOC_PROPAGATE_REFLINK_P_OPTS, BCHFS_IOC_READDIR_FLAGS,
+    BCHFS_IOC_REINHERIT_ATTRS, BCHFS_IOC_SET_REFLINK_P_MAY_UPDATE_OPTS,
+    BCHFS_IOC_SUBVOL_DIFF, BCHFS_IOC_UNPOISON, FS_IOC_GOINGDOWN};
 use crate::data::{extents::ReadFlags, read::ReadErrReport};
 use crate::posix::dirent_format::{DType, DIRENT_NAME_MAX};
 use crate::posix::dev::dev_t;
@@ -49,7 +49,7 @@ use crate::errcode::{Errcode, BchError, Found};
 use crate::fs::Fs;
 use crate::posix::inode_opts::{reinherit_attrs as reinherit, InodeOptChange};
 use crate::util::os_str::{OsStr, OsStrExt};
-use crate::posix::ioctl::{extent_diff, get_damage, get_label, readdir_flags, reflink_p_propagate_opts, reflink_p_set_may_update_opts, snapshot_tree_v1, snapshot_tree_v2, subvol_diff, subvolume_list, subvolume_to_path, unpoison};
+use crate::posix::ioctl::{extent_diff, get_damage, get_label, journal_changes, readdir_flags, reflink_p_propagate_opts, reflink_p_set_may_update_opts, snapshot_tree_v1, snapshot_tree_v2, subvol_diff, subvolume_list, subvolume_to_path, unpoison};
 use crate::os::iattr::{ATTR_CTIME, ATTR_MTIME, ATTR_SIZE};
 use crate::init::{chardev::{ioctl_ret, copy_err_msg, fs_ioctl, ErrMsg, V2}, damage};
 use crate::util::alloc::Vec;
@@ -162,6 +162,16 @@ fn file_ioctl(file: &File, inode: &InodeInfo, regular: Option<&File<InodeFile>>,
             BCHFS_IOC_COMMIT_TMPFILE::input(user, |a| commit_tmpfile(file, inode, a)),
         <BCHFS_IOC_GET_CHANGE_COOKIE as Ioctl>::OPCODE =>
             BCHFS_IOC_GET_CHANGE_COOKIE::output(user, || Ok(inode.change_cookie())),
+        <BCHFS_IOC_JOURNAL_CHANGES as Ioctl>::OPCODE => {
+            let (dir, caller) = (inode.inum(), file.caller());
+            let is_dir = inode.vfs().is_dir();
+            BCHFS_IOC_JOURNAL_CHANGES::arg(user, |a| journal_changes(
+                fs, dir, is_dir,
+                |t, n, root, opened, out| subvol_diff_visible(t, caller, n, root, opened, out),
+                |t, parent_dir, root, out| dir_listing_visible(t, caller, parent_dir, root, out),
+                a,
+            ))
+        }
         <BCH_IOCTL_SUBVOLUME_LIST as Ioctl>::OPCODE => {
             let (start, caller) = (subvol_root(fs, subvol)?, file.caller());
             BCH_IOCTL_SUBVOLUME_LIST::arg(user, |a| subvolume_list(fs, subvol,
@@ -640,6 +650,27 @@ fn subvol_diff_visible(t: &TransAttempt<'_, '_>, caller: Caller<'_>, n: SubvolIn
     let Some(d_type) = w.d_type else { return Ok(None) };
     let opened_mask = if opened { c::MAY_READ } else { 0 };
     Ok(w.visible(t, caller, c::MAY_READ, opened_mask, out)?.then_some(d_type))
+}
+
+/// Check that @parent_dir is @root or a descendant directory under @root and
+/// that @caller has MAY_READ|MAY_EXEC on @parent_dir plus MAY_EXEC on all
+/// intermediate ancestors. Writes @parent_dir's relative path from @root to @out.
+fn dir_listing_visible(t: &TransAttempt<'_, '_>, caller: Caller<'_>, parent_dir: SubvolInum,
+                       root: SubvolInum, out: &mut Printbuf)
+    -> Result<bool, BchError>
+{
+    if namei::subvol_inum_eq(parent_dir, root) {
+        return Ok(true);
+    }
+    let Some(w) = WalkDown::find(t, parent_dir, root)? else { return Ok(false) };
+    let Some(target) = InodeInfo::get_trans(t, parent_dir).found()? else { return Ok(false) };
+    t.unlock();
+    let may_target = caller.may(target.vfs(), c::MAY_READ | c::MAY_EXEC).is_ok();
+    t.relock()?;
+    if !may_target {
+        return Ok(false);
+    }
+    w.visible(t, caller, c::MAY_EXEC, c::MAY_READ, out)
 }
 
 /// Verify the caller may inspect @old_root (a snapshot subvolume's root inode).

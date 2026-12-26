@@ -1596,6 +1596,330 @@ pub fn entry_log_str_eq(entry: &JsetEntry, s: &str) -> bool {
     msg.len() >= s.len() && &msg[..s.len()] == s.as_bytes()
 }
 
+// ---- Non-privileged read-only journal seq range scanner (BCHFS_IOC_JOURNAL_CHANGES) ----
+
+/// Maximum number of journal sequences scanned in a single O(delta) query.
+/// Wider spans return -ESTALE so userspace falls back to BCHFS_IOC_SUBVOL_DIFF.
+pub const JOURNAL_CHANGES_MAX_SEQ_SPAN: u64 = 65536;
+
+struct RingSnap {
+    buckets: Vec<u64>,
+    seqs:    Vec<u64>,
+    cur_idx: usize,
+}
+
+fn ring_snap(ca: &Dev) -> Result<Option<RingSnap>, BchError> {
+    for _ in 0..4 {
+        let nr = ca.journal.nr() as usize;
+        if nr == 0 {
+            return Ok(None);
+        }
+        let mut buckets = Vec::with_capacity(nr)?;
+        let mut seqs = Vec::with_capacity(nr)?;
+        let mut cur_idx = 0usize;
+        let matched = ca.with_journal_ring(|r| {
+            if r.nr() as usize != nr {
+                return false;
+            }
+            buckets.extend_from_slice(r.buckets()).expect("ring buckets capacity");
+            seqs.extend_from_slice(r.seqs()).expect("ring seqs capacity");
+            cur_idx = r.idx(JournalBucketStage::JOURNAL_BUCKET_cur) as usize;
+            true
+        });
+        if matched {
+            return Ok(Some(RingSnap { buckets, seqs, cur_idx }));
+        }
+    }
+    Ok(None)
+}
+
+struct DevRangeScanner<'a> {
+    fs:          &'a Fs,
+    ca:          &'a DevIoRef<DevReadRefKind>,
+    buf:         IoBuf,
+    bio:         BioBox<Bio<Buffer<IoBuf>>>,
+    bio_bytes:   usize,
+    chunk_bytes: usize,
+}
+
+impl<'a> DevRangeScanner<'a> {
+    fn new(fs: &'a Fs, ca: &'a DevIoRef<DevReadRefKind>) -> Result<Self, BchError> {
+        let chunk_bytes = (ca.bucket_bytes() as usize).next_power_of_two().min(JOURNAL_READ_CHUNK_BYTES);
+        let bio_bytes = chunk_bytes.min(JOURNAL_READ_BIO_MAX_BYTES);
+        let buf = io_buf(chunk_bytes, Flags::empty()).map_err(|_| fs.err(Errcode::ENOMEM_journal_read_buf_realloc))?;
+        let bio_buf = io_buf(bio_bytes, Flags::empty()).map_err(|_| fs.err(Errcode::ENOMEM_journal_read_buf_realloc))?;
+        let bio = BioBox::<Bio<Buffer<_>>>::new::<BchError, _>(
+            Buffer::nr_vecs(&bio_buf), c::req_op_REQ_OP_READ,
+            |b| b.init_from(|bio| Ok(Buffer::fill(bio, bio_buf))))?;
+        Ok(Self { fs, ca, buf, bio, bio_bytes, chunk_bytes })
+    }
+
+    fn read_window(&mut self, sector: u64, bytes: usize) -> Result<(), BchError> {
+        let mut done = 0usize;
+        while done < bytes {
+            let len = (bytes - done).min(self.bio_bytes);
+            let src = read_at(self.ca, &mut self.bio, sector + (done as u64 >> 9), len)?;
+            self.buf[done..done + len].copy_from_slice(src);
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// Peek the first block of @bucket_id to extract its starting jset seq
+    /// without reading the entire bucket (used after clean mounts when
+    /// in-memory ring seqs are zero).
+    fn peek_first_seq(&mut self, bucket_id: u64) -> Option<u64> {
+        let sector = self.ca.bucket_to_sector(bucket_id);
+        let block_bytes = 512usize << self.fs.block_bits();
+        let buf = read_at(self.ca, &mut self.bio, sector, block_bytes).ok()?;
+        let h = cast_plain::<Head<Jset>>(buf)?;
+        if h.magic.get() != self.fs.jset_magic() || !h.version.get().compatible() {
+            return None;
+        }
+        let seq = h.seq.get();
+        (seq != 0).then_some(seq)
+    }
+
+    /// Scan all intact jsets in @bucket_id silently (no fsck errors / no fs state mutation).
+    /// Returns (min_seq_seen, max_seq_seen) for valid headers in this bucket.
+    fn scan_bucket<F>(
+        &mut self,
+        bucket_id: u64,
+        start_seq: u64,
+        end_seq: u64,
+        seen: &mut [bool],
+        remaining: &mut usize,
+        cb: &mut F,
+    ) -> Result<(Option<u64>, Option<u64>), BchError>
+    where
+        F: FnMut(u64, &Jset<Unvalidated>) -> Result<(), BchError>,
+    {
+        let fs = self.fs;
+        let bucket_size = u64::from(self.ca.mi.get().bucket_size);
+        let start = self.ca.bucket_to_sector(bucket_id);
+        let end = start + bucket_size;
+        let mut offset = start;
+        let mut bmin: Option<u64> = None;
+        let mut bmax: Option<u64> = None;
+        let mut prev_seq = 0u64;
+
+        while offset < end && *remaining > 0 {
+            let win_start = offset;
+            let to_read = (((end - offset) << 9) as usize).min(self.chunk_bytes);
+            let win_end = win_start + (to_read as u64 >> 9);
+
+            if self.read_window(win_start, to_read).is_err() {
+                return Ok((bmin, bmax));
+            }
+
+            let buf = &mut self.buf[..to_read];
+            while offset < win_end && *remaining > 0 {
+                let rel = ((offset - win_start) << 9) as usize;
+                let avail_bytes = buf.len() - rel;
+                if avail_bytes < core::mem::size_of::<Head<Jset>>() {
+                    break;
+                }
+
+                let slice = &mut buf[rel..];
+                let Some(h) = cast_plain::<Head<Jset>>(slice) else { break };
+                if h.magic.get() != fs.jset_magic() || !h.version.get().compatible() {
+                    return Ok((bmin, bmax));
+                }
+
+                let Some(entry_bytes) = h.u64s()
+                    .checked_mul(core::mem::size_of::<u64>())
+                    .and_then(|b| b.checked_add(core::mem::size_of::<Head<Jset>>()))
+                else {
+                    return Ok((bmin, bmax));
+                };
+                let bucket_bytes_left = ((end - offset) as usize) << 9;
+                if entry_bytes > bucket_bytes_left || entry_bytes > self.chunk_bytes {
+                    return Ok((bmin, bmax));
+                }
+                if entry_bytes > avail_bytes {
+                    if rel > 0 && win_end < end {
+                        break;
+                    }
+                    return Ok((bmin, bmax));
+                }
+
+                let Ok(j) = Jset::<Unvalidated>::from_bytes_mut(&mut slice[..entry_bytes]) else {
+                    return Ok((bmin, bmax));
+                };
+                let sectors = j.sectors(fs.block_bits()) as u64;
+                if sectors == 0 || offset + sectors > end {
+                    return Ok((bmin, bmax));
+                }
+
+                let seq = j.seq.get();
+                if seq == 0 || seq < prev_seq {
+                    /* Hit stale entries from an earlier wrap of this bucket */
+                    return Ok((bmin, bmax));
+                }
+                prev_seq = seq;
+                bmin = Some(bmin.map_or(seq, |m| m.min(seq)));
+                bmax = Some(bmax.map_or(seq, |m| m.max(seq)));
+
+                if seq > end_seq {
+                    /* Entries in a bucket are strictly ascending by seq */
+                    return Ok((bmin, bmax));
+                }
+
+                if seq >= start_seq {
+                    let idx = (seq - start_seq) as usize;
+                    if !seen[idx] {
+                        let (csum_good, _) = jset_csum_good(fs, j);
+                        if !csum_good {
+                            return Ok((bmin, bmax));
+                        }
+                        if j.encrypt(fs).is_err() {
+                            return Ok((bmin, bmax));
+                        }
+                        if !j.start.iter().checked().all(|e| e.is_ok()) {
+                            return Ok((bmin, bmax));
+                        }
+                        cb(seq, j)?;
+                        seen[idx] = true;
+                        *remaining -= 1;
+                    }
+                }
+
+                offset += sectors;
+            }
+        }
+
+        Ok((bmin, bmax))
+    }
+}
+
+/// Read and invoke @cb once for each checksum-verified, non-blacklisted
+/// journal entry in [start_seq ..= end_seq] across online journal devices.
+///
+/// Strictly O(delta): walks backwards from each device's write head and stops
+/// early as soon as all sequences in [start_seq ..= end_seq] are recovered.
+/// Never mutates filesystem state or triggers fsck errors.
+/// Returns Err(Errno::ESTALE) if any non-blacklisted sequence in the range is
+/// missing/discarded/reclaimed or if the span exceeds JOURNAL_CHANGES_MAX_SEQ_SPAN.
+pub fn journal_scan_seq_range<F>(
+    fs: &Fs,
+    start_seq: u64,
+    end_seq: u64,
+    mut cb: F,
+) -> Result<(), BchError>
+where
+    F: FnMut(u64, &Jset<Unvalidated>) -> Result<(), BchError>,
+{
+    if start_seq == 0 || start_seq > end_seq {
+        return Ok(());
+    }
+    let span = end_seq - start_seq + 1;
+    if span > JOURNAL_CHANGES_MAX_SEQ_SPAN {
+        return Err(crate::util::errno::Errno::ESTALE.into());
+    }
+
+    let mut seen = Vec::from_elem(false, span as usize)?;
+    let mut remaining = 0usize;
+    for i in 0..span {
+        let seq = start_seq + i;
+        if fs.journal_seq_is_blacklisted(seq, false) {
+            seen[i as usize] = true;
+        } else {
+            remaining += 1;
+        }
+    }
+    if remaining == 0 {
+        return Ok(());
+    }
+
+    for dev in fs.members() {
+        if remaining == 0 {
+            break;
+        }
+        if dev.journal.nr() == 0 {
+            continue;
+        }
+        let Some(ca) = fs.dev_get_ioref::<DevReadRefKind>(dev.dev_idx.into()) else {
+            continue;
+        };
+        let Some(snap) = ring_snap(&ca)? else {
+            continue;
+        };
+        let nr = snap.buckets.len();
+        if nr == 0 {
+            continue;
+        }
+
+        let mut scanner = DevRangeScanner::new(fs, &ca)?;
+        let mut saw_non_empty = false;
+        let mut prev_bucket_min: Option<u64> = None;
+
+        for step in 0..nr {
+            if remaining == 0 {
+                break;
+            }
+            let idx = (snap.cur_idx + nr - (step % nr)) % nr;
+            let known_seq = snap.seqs[idx];
+
+            /*
+             * Fast skip when in-memory ring seqs are populated:
+             * step == 0 (cur_idx) is always scanned because new writes may have
+             * landed in it or ring.seqs may be 0 after a clean mount.
+             */
+            if step > 0 && known_seq != 0 && known_seq < start_seq {
+                break;
+            }
+
+            let bucket_id = snap.buckets[idx];
+            if step > 0 && known_seq == 0 {
+                match scanner.peek_first_seq(bucket_id) {
+                    None => {
+                        if saw_non_empty || step >= 2 {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(first_seq) if first_seq > end_seq => {
+                        saw_non_empty = true;
+                        prev_bucket_min = Some(prev_bucket_min.map_or(first_seq, |m| m.min(first_seq)));
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            let (bmin, bmax) = scanner.scan_bucket(
+                bucket_id, start_seq, end_seq, &mut seen, &mut remaining, &mut cb,
+            )?;
+
+            match (bmin, bmax) {
+                (Some(mn), Some(mx)) => {
+                    saw_non_empty = true;
+                    if mx < start_seq {
+                        break;
+                    }
+                    if let Some(pmn) = prev_bucket_min {
+                        if mx > pmn {
+                            /* Wrapped back into stale pre-discard buckets */
+                            break;
+                        }
+                    }
+                    prev_bucket_min = Some(prev_bucket_min.map_or(mn, |m| m.min(mn)));
+                }
+                _ => {
+                    if step > 0 && (saw_non_empty || step >= 2) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if remaining != 0 {
+        return Err(crate::util::errno::Errno::ESTALE.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

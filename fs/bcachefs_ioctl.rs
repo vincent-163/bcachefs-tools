@@ -149,6 +149,7 @@ ioctl! {
     BCHFS_IOC_EXTENT_DIFF		= _IOWR(0xbc, 74, IoctlExtentDiff),
     BCHFS_IOC_COMMIT_TMPFILE		= _IOW(0xbc, 75, IoctlCommitTmpfile),
     BCHFS_IOC_GET_CHANGE_COOKIE		= _IOR(0xbc, 76, u64),
+    BCHFS_IOC_JOURNAL_CHANGES		= _IOWR(0xbc, 77, IoctlJournalChanges),
 }
 
 /*
@@ -1157,6 +1158,7 @@ pub const SUBVOL_DIFF_CHANGE_MODIFIED: u32     = 1 << 1;
 pub const SUBVOL_DIFF_CHANGE_META_CHANGED: u32 = 1 << 2;
 pub const SUBVOL_DIFF_CHANGE_DELETED: u32      = 1 << 3;
 pub const SUBVOL_DIFF_CHANGE_RENAMED: u32      = 1 << 4;
+pub const SUBVOL_DIFF_CHANGE_DIR_HINT: u32     = 1 << 5;
 
 /*
  * BCHFS_IOC_SUBVOL_DIFF: non-privileged incremental change enumeration for
@@ -1264,11 +1266,47 @@ pub struct IoctlCommitTmpfile {
     pub pad: u64,
 }
 
+/// BCHFS_IOC_JOURNAL_CHANGES's input @flags.
+#[stable_enum(closed)]
+#[mask(JournalChangesFlags: u32)]
+#[repr(u32)]
+pub enum JournalChangesFlag {
+    REGULAR_ONLY = 0,
+    NO_FLUSH = 1,
+}
+
+/// BCHFS_IOC_JOURNAL_CHANGES's output @out_flags bits.
+pub const JOURNAL_CHANGES_OUT_MORE: u32            = 1 << 0;
+pub const JOURNAL_CHANGES_OUT_TRUNCATED_PATHS: u32 = 1 << 1;
+
+/*
+ * BCHFS_IOC_JOURNAL_CHANGES: non-privileged, strictly O(delta) persistent
+ * journal change feed for a directory subtree (reuses IoctlSubvolDiffEntryHead
+ * records in @buf). Returns -ESTALE when since_journal_seq == 0 or outside
+ * the intact on-disk journal window.
+ */
+#[repr(C)]
+#[derive(Clone, Copy, Default, MaybeZeroable, Plain, TypeInfo)]
+pub struct IoctlJournalChanges {
+    pub since_journal_seq: u64,
+    pub cur_journal_seq: u64,
+    pub cursor: u64,
+    pub flags: JournalChangesFlags,
+    pub out_flags: u32,
+    pub buf: u64,
+    pub buf_size: u32,
+    pub used: u32,
+    pub nr_entries: u32,
+    pub pad: u32,
+    pub reserved: u64,
+}
+
 const _: () = assert!(core::mem::size_of::<IoctlSubvolDiff>() == 48);
 const _: () = assert!(core::mem::size_of::<IoctlSubvolDiffEntryHead>() == 56);
 const _: () = assert!(core::mem::size_of::<IoctlExtentDiff>() == 64);
 const _: () = assert!(core::mem::size_of::<IoctlExtentDiffRange>() == 48);
 const _: () = assert!(core::mem::size_of::<IoctlCommitTmpfile>() == 24);
+const _: () = assert!(core::mem::size_of::<IoctlJournalChanges>() == 64);
 
 #[cfg(test)]
 mod sync_abi_tests {
@@ -1311,12 +1349,27 @@ mod sync_abi_tests {
         assert_eq!(offset_of!(IoctlCommitTmpfile, name_ptr), 8);
         assert_eq!(offset_of!(IoctlCommitTmpfile, pad), 16);
 
+        assert_eq!(size_of::<IoctlJournalChanges>(), 64);
+        assert_eq!(align_of::<IoctlJournalChanges>(), 8);
+        assert_eq!(offset_of!(IoctlJournalChanges, since_journal_seq), 0);
+        assert_eq!(offset_of!(IoctlJournalChanges, cur_journal_seq), 8);
+        assert_eq!(offset_of!(IoctlJournalChanges, cursor), 16);
+        assert_eq!(offset_of!(IoctlJournalChanges, flags), 24);
+        assert_eq!(offset_of!(IoctlJournalChanges, out_flags), 28);
+        assert_eq!(offset_of!(IoctlJournalChanges, buf), 32);
+        assert_eq!(offset_of!(IoctlJournalChanges, buf_size), 40);
+        assert_eq!(offset_of!(IoctlJournalChanges, used), 44);
+        assert_eq!(offset_of!(IoctlJournalChanges, nr_entries), 48);
+        assert_eq!(offset_of!(IoctlJournalChanges, pad), 52);
+        assert_eq!(offset_of!(IoctlJournalChanges, reserved), 56);
+
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             assert_eq!(<BCHFS_IOC_SUBVOL_DIFF as Ioctl>::OPCODE, 0xc030_bc49);
             assert_eq!(<BCHFS_IOC_EXTENT_DIFF as Ioctl>::OPCODE, 0xc040_bc4a);
             assert_eq!(<BCHFS_IOC_COMMIT_TMPFILE as Ioctl>::OPCODE, 0x4018_bc4b);
             assert_eq!(<BCHFS_IOC_GET_CHANGE_COOKIE as Ioctl>::OPCODE, 0x8008_bc4c);
+            assert_eq!(<BCHFS_IOC_JOURNAL_CHANGES as Ioctl>::OPCODE, 0xc040_bc4d);
         }
     }
 
