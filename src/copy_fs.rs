@@ -418,10 +418,21 @@ fn link_file_data(
         }
     }
 
+    let dev_end_bytes = if s.migrate_type == MigrateType::Migrate {
+        let ca = fs.dev_get(0).expect("device 0, the one migrate links data on");
+        (ca.mi.get().nbuckets * u64::from(ca.mi.get().bucket_size)) << 9
+    } else {
+        u64::MAX
+    };
+
     // Second pass: link or copy extents
     let fm = fiemap::Fiemap::new(&src_fd);
     for extent in fm {
         let extent = extent.map_err(|_| BchError::from(Errcode::EIO_copy_fs_fiemap_link))?;
+
+        if extent.fe_logical >= src_size {
+            continue;
+        }
 
         s.total_input += extent.fe_length;
 
@@ -430,10 +441,12 @@ fn link_file_data(
         let visible_len = std::cmp::min(src_size - extent.fe_logical, length);
 
         // Copied, not linked: all of it unless migrating, extents fiemap
-        // can't place, and data in bcachefs's superblock region
+        // can't place, data in bcachefs's superblock region, and data extending
+        // past the last full bcachefs bucket at the end of the device
         if s.migrate_type == MigrateType::Copy
             || extent.fe_flags.intersects(FIEMAP_UNLINKABLE)
             || extent.fe_physical < s.reserve_start
+            || extent.fe_physical.saturating_add(length) > dev_end_bytes
         {
             copy_data(fs, dst, src_fd, extent.fe_logical, extent.fe_logical + visible_len)?;
             s.total_wrote += visible_len;

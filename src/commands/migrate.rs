@@ -352,6 +352,17 @@ fn migrate_fs(
         force,
     )?;
 
+    // Clamp reservation extents to the end of the last full bcachefs bucket so
+    // find_superblock_space(), mark_unreserved_space(), and reserve_old_fs_space()
+    // never reference sectors past nbuckets * bucket_size on unaligned devices.
+    let max_bytes = c_dev.nbuckets * bucket_size;
+    let extents: Vec<Range<u64>> = extents.into_iter()
+        .filter_map(|r| {
+            let end = r.end.min(max_bytes);
+            (r.start < end).then_some(r.start..end)
+        })
+        .collect();
+
     // Find superblock location within reserved extents
     let (sb_offset, sb_end) = find_superblock_space(
         &extents,
