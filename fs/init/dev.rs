@@ -1130,6 +1130,7 @@ impl StateLockWrite<'_> {
             ca.io_ref_write.start();
         }
 
+        fs.discards.reset_cursor();
         fs.do_discards_async();
     }
 

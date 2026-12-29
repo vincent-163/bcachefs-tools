@@ -582,7 +582,12 @@ impl TransAttempt<'_, '_> {
             ca.usage_read_fast_into(&mut req.usage);
             let avail = ca.free_buckets_at(&req.usage, req.watermark);
 
-            if req.usage.buckets[DataType::need_discard] > avail.min(ca.mi.get().nbuckets >> 7) {
+            let discard_thresh = if ca.zoned_sub_per_zone() > 1 {
+                avail
+            } else {
+                avail.min(ca.mi.get().nbuckets >> 7)
+            };
+            if req.usage.buckets[DataType::need_discard] > discard_thresh {
                 fs.do_discards_async();
             }
             if req.usage.buckets[DataType::need_gc_gens] > avail {

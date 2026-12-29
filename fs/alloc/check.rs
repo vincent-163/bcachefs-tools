@@ -223,6 +223,7 @@ fn check_alloc_key<'t>(
                 return Ok(());
             }
             t.bit_mod_buffered(Btree::need_discard, discard_iter.pos(), true)?;
+            t.fs().discards.rewind_cursor(discard_iter.pos().inode);
         }
     }
 

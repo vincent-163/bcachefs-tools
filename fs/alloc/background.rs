@@ -1642,6 +1642,10 @@ fn trigger_alloc(t: &TransAttempt<'_, '_>, op: &mut TriggerOp<'_, '_>) -> Result
             bucket_do_discard_index(t, p, new_a, true)?;
         }
 
+        if became(is(DataType::need_discard), &old_a, new_a) || became(is(DataType::free), &old_a, new_a) {
+            ca.zoned_clear_discard_skip_bucket(b);
+        }
+
         if became(is(DataType::cached), &old_a, new_a) && !fs.bucket_is_open(dev, b) &&
            ca.should_invalidate_buckets(&ca.usage_read_fast()) != 0 {
             ca.do_invalidates();

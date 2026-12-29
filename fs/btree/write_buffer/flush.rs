@@ -500,6 +500,15 @@ pub(super) fn flush_locked(trans: &BtreeTrans<'_>, wb: &FsBtreeWriteBuffer, g: &
     });
     live.sorted.set(sorted.len(), sorted.capacity());
 
+    let min_need_discard_seq = if btree == Btree::need_discard {
+        keys.iter()
+            .filter(|k| k.journal_seq != 0 && k.k.is::<crate::format::Set>() && k.k.k.p.inode > 0)
+            .map(|k| k.k.k.p.inode)
+            .min()
+    } else {
+        None
+    };
+
     let ret = 'err: {
         let s = unsafe { Shard::new(keys, sorted) };
         if let Err(e) = flush_sorted_sharded(trans, wb, s, &live.nr_shards_total, accounting_replay_done, &mut cnt) {
@@ -582,6 +591,15 @@ pub(super) fn flush_locked(trans: &BtreeTrans<'_>, wb: &FsBtreeWriteBuffer, g: &
     if ret.is_err() || could_not_insert == 0 {
         wb.pin_drop(Buf::Flushing);
         keys.clear(&live.keys);
+    }
+
+    if ret.is_ok()
+        && let Some(seq) = min_need_discard_seq
+    {
+        fs.discards.rewind_cursor(seq);
+        if seq < fs.journal.lock.rewind_seq_ondisk.get() {
+            fs.do_discards_async();
+        }
     }
 
     if let Err(e) = ret {

@@ -119,7 +119,7 @@ const INTERNAL: &[Attr<Fs, BchError>] = &gated(started, [
     Attr::wo(c"trigger_btree_updates",  |c, _| Ok(c.btree_interior_updates_kick())),
     Attr::wo(c"trigger_btree_cache_shrink",     |c, s| Ok(c.btree.cache.shrink(parse_int(s)?))),
     Attr::wo(c"trigger_btree_key_cache_shrink", |c, s| Ok(c.btree.key_cache.shrink(parse_int(s)?))),
-    Attr::wo(c"trigger_discards",       |c, _| Ok(c.do_discards_async())),
+    Attr::wo(c"trigger_discards",       |c, _| { c.discards.reset_cursor(); Ok(c.do_discards_async()) }),
     Attr::wo(c"trigger_invalidates",    |c, _| Ok(c.do_invalidates())),
     Attr::wo(c"trigger_freelist_wakeup", |c, _| Ok(c.alloc_wake_all())),
     Attr::wo(c"trigger_recalc_capacity", |c, _| Ok(c.state_lock_read().recalc_capacity())),

@@ -45,7 +45,7 @@
 //! ref - so going read-only, and a device going offline, wait for them.
 
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::alloc::background::alloc_to_v4;
 use crate::alloc::backpointers::{backpointer_get_key, BackpointerPos};
 use crate::alloc::buckets::{bucket_to_u64, u64_to_bucket};
@@ -55,7 +55,7 @@ use crate::alloc::format::AllocV4;
 use crate::alloc::lru::LruPos;
 use crate::alloc::lru_format::LRU_TIME_MAX;
 use crate::btree::bkey::prelude::*;
-use crate::btree::bkey::{pos, BkeySC, POS_MIN};
+use crate::btree::bkey::{pos, BkeySC};
 use crate::btree::bkey_buf::BkeyBuf;
 use crate::btree::iter::{BtreeIter, BtreeIterFlags, BtreeTrans, CommitFlags, CommitOpts, LoopFlow,
     TransAttempt, TransBkey, UpdateTriggerFlags, Watermark};
@@ -108,6 +108,21 @@ pub struct FsDiscards {
     #[init(new_lock!(Vec::new()))]
     pub(crate) in_flight: Locked<Mutex, Vec<u64>>,
 
+    /// Zoned physical zones (`(dev << 32) | zone`) queued for targeted
+    /// discard re-check (e.g. after an open sub-bucket/zone closed or defrag
+    /// finished an empty idle zone) without rescanning `Btree::need_discard`.
+    #[pin]
+    #[init(new_lock!(Vec::new()))]
+    pub(crate) zoned_recheck: Locked<Mutex, Vec<u64>>,
+
+    /// Lowest `journal_seq` in `Btree::need_discard` that `do_discards()` must
+    /// scan from on its next pass (only stored by `do_discards()`).
+    pub(crate) cursor_seq: AtomicU64,
+
+    /// Lowest `journal_seq + 1` of newly flushed or newly eligible
+    /// `need_discard` keys that arrived concurrently (`0` = none).
+    pub(crate) min_pending_seq_plus1: AtomicU64,
+
     /// The worker's progress, for sysfs and the allocator's stuck report.
     #[pin]
     #[init(SeqLock::new(DiscardState::default()))]
@@ -137,8 +152,21 @@ enum DiscardCount {
     need_journal_commit,
     need_rewind_advance,
     bad_data_type,
+    zoned_partial,
     discarded,
     committed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BucketOutcome {
+    /// Discarded/freed, or definitively skipped (nouse, nochanges, unwritable,
+    /// zoned partial zone, zoned waiting on unrewound sibling or close-recheck):
+    /// does not need to hold back `cursor_seq`.
+    Done,
+    /// Skipped for a transient condition (not_rw, eexist, open, bad_data_type,
+    /// need_journal_commit, need_rewind_advance): `do_discards()` must not
+    /// advance `cursor_seq` past this key's `journal_seq`.
+    RetryLater,
 }
 
 /// The buckets a discard worker looked at, in sectors, and what it last
@@ -261,6 +289,7 @@ impl Fs {
         prt!(out, "journal flushed seq:\t{} -> {}\n",
              j.flushing_seq.load(core::sync::atomic::Ordering::Relaxed), j.lock.flushed_seq_ondisk.get());
         prt!(out, "journal rewind seq:\t{} -> {}\n", j.lock.rewind_seq.get(), j.lock.rewind_seq_ondisk.get());
+        prt!(out, "discard cursor seq:\t{}\n", d.cursor_seq.load(Ordering::Relaxed));
 
         prt!(out, "In flight:\n");
         let mut out = out.indent(2);
@@ -314,6 +343,45 @@ pub(crate) fn discard_opt_enabled(fs: &Fs, ca: &Dev) -> bool {
 }
 
 impl FsDiscards {
+    /// Rewind the discard scan cursor so the next pass of `do_discards()`
+    /// starts at or below `seq`. Lock-free and race-free with concurrent passes.
+    pub fn rewind_cursor(&self, seq: u64) {
+        rewind_min_seq_plus1(&self.min_pending_seq_plus1, seq);
+    }
+
+    fn take_pending_cursor(&self) -> Option<u64> {
+        take_min_seq_plus1(&self.min_pending_seq_plus1)
+    }
+
+    /// Clear cached per-zone `ZONE_FLAG_DISCARD_SKIP` hints across all zoned
+    /// devices and rewind `do_discards()` to `POS_MIN`.
+    pub fn reset_cursor(&self) {
+        let fs = self.container();
+        {
+            let rcu = read_lock();
+            for ca in fs.devs_rcu(&rcu) {
+                if let Some(z) = ca.zoned().filter(|z| z.sub_buckets_per_zone > 1) {
+                    z.zone_clear_all_discard_skip();
+                }
+            }
+        }
+        self.rewind_cursor(0);
+    }
+
+    /// Queue a specific zoned physical zone for targeted discard re-check at
+    /// the start of the next `do_discards()` pass.
+    pub fn enqueue_zoned_recheck(&self, dev: u32, zone: u64) {
+        let key = (u64::from(dev) << 32) | (zone & 0xFFFF_FFFF);
+        let mut q = self.zoned_recheck.lock();
+        if q.contains(&key) {
+            return;
+        }
+        if q.push(key).is_err() {
+            drop(q);
+            self.rewind_cursor(0);
+        }
+    }
+
     /// Whether a discard of @bucket could be issued, with none in flight for
     /// it and room on its device.
     fn check(&self, bucket: Bpos, fastpath: bool) -> Result<(), NotAdded> {
@@ -441,11 +509,11 @@ impl<'a> Worker<'a> {
     }
 
     /// Counted, by why: one in flight for it, or none to be had.
-    fn refused(&self, n: NotAdded, bucket_size: u64) -> Result<(), BchError> {
+    fn refused(&self, n: NotAdded, bucket_size: u64) -> Result<BucketOutcome, BchError> {
         match n {
             NotAdded::Exists => {
                 self.count(DiscardCount::eexist, bucket_size);
-                Ok(())
+                Ok(BucketOutcome::RetryLater)
             }
             NotAdded::Full(e) => {
                 self.count(DiscardCount::eagain, bucket_size);
@@ -456,12 +524,27 @@ impl<'a> Worker<'a> {
 
     /// Discard @bucket - or, on a device that doesn't discard, mark it free -
     /// unless something says not yet, which is counted.
-    fn one_bucket(&self, t: &TransAttempt<'_, '_>, bucket: Bpos, bucket_size: u64) -> Result<(), BchError> {
+    fn one_bucket(&self, t: &TransAttempt<'_, '_>, bucket: Bpos, bucket_size: u64) -> Result<BucketOutcome, BchError> {
         let fs = t.fs();
 
         if unlikely(dev_bucket_nouse(fs, bucket)) {
-            return Ok(());
+            return Ok(BucketOutcome::Done);
         }
+
+        // Fast-path skip for zoned logical sub-bucket zones already known to
+        // contain live sub-buckets: avoids touching Btree::alloc entirely.
+        if !self.fastpath {
+            let rcu = read_lock();
+            if let Some(ca) = fs.dev_rcu(bucket.inode as u32, &rcu)
+                && ca.is_swr_bucket(bucket.offset)
+                && let Some(z) = ca.zoned().filter(|z| z.sub_buckets_per_zone > 1)
+                && z.zone_discard_skip(z.bucket_to_zone(bucket.offset))
+            {
+                self.count(DiscardCount::zoned_partial, bucket_size);
+                return Ok(BucketOutcome::Done);
+            }
+        }
+
         if let Err(n) = fs.discards.check(bucket, self.fastpath) {
             return self.refused(n, bucket_size);
         }
@@ -475,8 +558,9 @@ impl<'a> Worker<'a> {
         // Why not yet, if not: the count it goes in
         let skip = if self.fastpath && seq_empty != 0 {
             // Queued to the fast path, but emptied again since by a transaction
-            // whose journal entry needs a flush
-            Some(DiscardCount::need_journal_commit)
+            // whose journal entry needs a flush (tracked by Btree::need_discard).
+            self.count(DiscardCount::need_journal_commit, bucket_size);
+            return Ok(BucketOutcome::Done);
         } else if seq_empty > flushed {
             Some(DiscardCount::need_journal_commit)
         } else if seq_empty >= rewind_ondisk {
@@ -492,12 +576,28 @@ impl<'a> Worker<'a> {
         };
         if let Some(c) = skip {
             self.count(c, bucket_size);
-            return Ok(());
+            if self.fastpath && matches!(c, DiscardCount::open) {
+                let rcu = read_lock();
+                if let Some(ca) = fs.dev_rcu(bucket.inode as u32, &rcu)
+                    && ca.is_swr_bucket(bucket.offset)
+                    && let Some(z) = ca.zoned().filter(|z| z.sub_buckets_per_zone > 1)
+                {
+                    let zone = z.bucket_to_zone(bucket.offset);
+                    z.zone_set_discard_wait_close(zone);
+                    if !fs.bucket_is_open_safe(bucket.inode as u32, bucket.offset) {
+                        z.zone_clear_discard_wait_close(zone);
+                        fs.discards.enqueue_zoned_recheck(bucket.inode as u32, zone);
+                        fs.do_discards_async();
+                    }
+                    return Ok(BucketOutcome::Done);
+                }
+            }
+            return Ok(BucketOutcome::RetryLater);
         }
 
         let Some(ca) = fs.dev_get_ioref::<DevWriteRefKind>(bucket.inode as u32) else {
             self.count(DiscardCount::not_rw, bucket_size);
-            return Ok(());
+            return Ok(BucketOutcome::RetryLater);
         };
 
         let is_swr = ca.is_swr_bucket(bucket.offset);
@@ -505,7 +605,7 @@ impl<'a> Worker<'a> {
         let mut reset_zone_idx: Option<u64> = None;
         if is_swr {
             if fs.opts.nochanges.get() || ca.zoned_bucket_unwritable(bucket.offset) {
-                return Ok(());
+                return Ok(BucketOutcome::Done);
             }
             let (dirty, cached, stripe) = (a.v().dirty_sectors, a.v().cached_sectors, a.v().stripe_sectors);
             if dirty != 0 || cached != 0 || stripe != 0 {
@@ -523,36 +623,103 @@ impl<'a> Worker<'a> {
 
             // Logical sub-bucket mode (`sub_buckets_per_zone > 1`): a physical
             // zone can ONLY be reset when EVERY sub-bucket in the zone is empty
-            // (need_discard or free, 0 live sectors, 0 open buckets).
+            // (free, or need_discard past journal flush/rewind, 0 live sectors,
+            // 0 open buckets).
             if let Some(z) = ca.zoned().filter(|z| z.sub_buckets_per_zone > 1) {
                 let zone = z.bucket_to_zone(bucket.offset);
                 let first_b = z.zone_first_bucket(zone);
                 let end_b = (first_b + u64::from(z.sub_buckets_per_zone)).min(ca.mi.get().nbuckets);
                 let dev_u32 = bucket.inode as u32;
 
-                // Verify every sub-bucket in this physical zone is reclaimable
-                for sb in first_b..end_b {
-                    if fs.bucket_is_open(dev_u32, sb) {
-                        return Ok(());
-                    }
-                    if sb == bucket.offset {
-                        continue;
-                    }
-                    let mut siter = BtreeIter::new(t, Btree::alloc, pos(bucket.inode, sb),
-                                                   BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
-                    let Some(sk) = siter.peek_slot(t)? else { continue };
-                    let sa = alloc_to_v4(sk);
-                    if sa.dirty_sectors != 0 || sa.cached_sectors != 0 || sa.stripe_sectors != 0 {
-                        return Ok(());
-                    }
-                    match sa.data_type() {
-                        DataType::free | DataType::need_discard => {}
-                        _ => return Ok(()),
-                    }
+                // Dekker store-then-scan: tentatively set ZONE_FLAG_DISCARD_SKIP
+                // before reading sibling alloc keys so any concurrent commit
+                // emptying the last live sub-bucket clears SKIP after our store.
+                if !self.fastpath {
+                    z.zone_set_discard_skip(zone);
                 }
 
-                if !ca.zoned_sub_try_start_reset(zone) {
-                    return Ok(());
+                let scan = (|| -> Result<(bool, bool, bool, bool), BchError> {
+                    let mut has_live = false;
+                    let mut has_unflushed = false;
+                    let mut has_unrewound = false;
+                    let mut has_open = false;
+
+                    for sb in first_b..end_b {
+                        if fs.bucket_is_open(dev_u32, sb) {
+                            has_open = true;
+                        }
+                        if sb == bucket.offset {
+                            continue;
+                        }
+                        let mut siter = BtreeIter::new(t, Btree::alloc, pos(bucket.inode, sb),
+                                                       BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
+                        let Some(sk) = siter.peek_slot(t)? else { continue };
+                        let sa = alloc_to_v4(sk);
+                        if sa.dirty_sectors != 0 || sa.cached_sectors != 0 || sa.stripe_sectors != 0 {
+                            has_live = true;
+                            break;
+                        }
+                        match sa.data_type() {
+                            DataType::free => {}
+                            DataType::need_discard => {
+                                if sa.journal_seq_empty > flushed {
+                                    has_unflushed = true;
+                                } else if sa.journal_seq_empty >= rewind_ondisk {
+                                    has_unrewound = true;
+                                }
+                            }
+                            _ => {
+                                has_live = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok((has_live, has_unflushed, has_unrewound, has_open))
+                })();
+
+                let (has_live, has_unflushed, has_unrewound, has_open) = match scan {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Transaction restart or error: clear tentative SKIP so
+                        // the retry does not skip this zone prematurely.
+                        if !self.fastpath {
+                            z.zone_clear_discard_skip(zone);
+                        }
+                        return Err(e);
+                    }
+                };
+
+                if has_live {
+                    self.count(DiscardCount::zoned_partial, bucket_size);
+                    return Ok(BucketOutcome::Done);
+                }
+
+                // No live sub-buckets remain; clear SKIP so subsequent checks proceed.
+                z.zone_clear_discard_skip(zone);
+
+                if has_unflushed {
+                    self.count(DiscardCount::need_journal_commit, bucket_size);
+                    // Unflushed sibling has journal_seq_empty > flushed >= rewind_ondisk
+                    // and will trigger this zone once flushed and rewound.
+                    return Ok(BucketOutcome::Done);
+                }
+                if has_unrewound {
+                    self.count(DiscardCount::need_rewind_advance, bucket_size);
+                    // Unrewound sibling sits at >= rewind_ondisk in Btree::need_discard
+                    // and will trigger this zone once rewind_seq_ondisk advances past it.
+                    return Ok(BucketOutcome::Done);
+                }
+
+                if has_open || !ca.zoned_sub_try_start_reset(zone) {
+                    // Dekker store-then-recheck so an open bucket or reset
+                    // completing concurrently cannot miss waking us.
+                    z.zone_set_discard_wait_close(zone);
+                    let still_open = (first_b..end_b).any(|sb| fs.bucket_is_open(dev_u32, sb));
+                    if still_open || !ca.zoned_sub_try_start_reset(zone) {
+                        self.count(DiscardCount::open, bucket_size);
+                        return Ok(BucketOutcome::Done);
+                    }
+                    z.zone_clear_discard_wait_close(zone);
                 }
                 claim_bucket = pos(bucket.inode, first_b);
                 reset_zone_idx = Some(zone);
@@ -560,7 +727,7 @@ impl<'a> Worker<'a> {
         } else if !discard_opt_enabled(fs, &ca) ||
                   blkdev::max_discard_sectors(ca.bdev()) == 0 ||
                   fs.opts.nochanges.get() {
-            return self.mark_free_key(t, &iter, a);
+            return self.mark_free_key(t, &iter, a).map(|()| BucketOutcome::Done);
         }
 
         let issued = match self.g.try_get() {
@@ -572,7 +739,7 @@ impl<'a> Worker<'a> {
                 t.unlock();
                 d.submit(fs, r);
                 self.count(DiscardCount::discarded, bucket_size);
-                Ok(())
+                Ok(BucketOutcome::Done)
             }
             Err(n) => {
                 if let Some(zone) = reset_zone_idx {
@@ -581,6 +748,42 @@ impl<'a> Worker<'a> {
                 self.refused(n, bucket_size)
             }
         }
+    }
+
+    /// Targeted discard check for a single zoned physical zone queued via
+    /// `FsDiscards::zoned_recheck`, avoiding a full `Btree::need_discard` scan.
+    fn recheck_zoned_zone(&self, t: &TransAttempt<'_, '_>, dev: u32, zone: u64) -> Result<(), BchError> {
+        let fs = t.fs();
+        let Some(ca) = fs.dev_get_ioref::<DevWriteRefKind>(dev) else {
+            return Ok(());
+        };
+        let Some(z) = ca.zoned().filter(|z| z.sub_buckets_per_zone > 1) else {
+            return Ok(());
+        };
+        if zone < u64::from(z.nr_conv_zones) || zone >= u64::from(z.nr_zones) {
+            return Ok(());
+        }
+        z.zone_clear_discard_skip(zone);
+        let first_b = z.zone_first_bucket(zone);
+        let end_b = (first_b + u64::from(z.sub_buckets_per_zone)).min(ca.mi.get().nbuckets);
+        let bucket_size = u64::from(ca.mi.get().bucket_size);
+
+        for sb in first_b..end_b {
+            let bpos = pos(u64::from(dev), sb);
+            let mut iter = BtreeIter::new(t, Btree::alloc, bpos,
+                                          BtreeIterFlags::SLOTS | BtreeIterFlags::CACHED);
+            let Some(k) = iter.peek_slot(t)? else { continue };
+            let a = alloc_to_v4(k);
+            if a.data_type() == DataType::need_discard {
+                let _ = self.one_bucket(t, bpos, bucket_size)?;
+                return Ok(());
+            }
+            if a.dirty_sectors != 0 || a.cached_sectors != 0 || a.stripe_sectors != 0 ||
+               a.data_type() != DataType::free {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// @a, its bucket discarded or on a device that doesn't discard, committed
@@ -792,50 +995,105 @@ fn do_discards(fs: &Fs) {
         stack_pin_init!(let g = Gather::new());
         let mut w = Worker::new(Scope::new(&g), s, false);
 
-        // need_discard, by the journal seq each bucket was emptied at, up to
-        // the rewind limit on disk - flushed, and can no longer be rewound past
-        let mut iter = BtreeIter::new(&trans, Btree::need_discard, POS_MIN, BtreeIterFlags::empty());
-        let mut ret = iter.for_each(&trans, |t, _, k| {
-            let journal_seq = k.k.p.inode;
-            let p = k.k.p;
-            let bucket = u64_to_bucket(p.offset);
-            let bucket_size = dev_bucket_size(fs, bucket.inode);
-
-            if journal_seq >= fs.journal.lock.rewind_seq_ondisk.get() {
-                return Ok(LoopFlow::Break(()));
-            }
-
-            if last != Some(p) {
-                s.write(|s| s.n[DiscardCount::seen] += bucket_size);
-            }
-            last = Some(p);
-
-            // Refused for its device's limit: the bucket again, once there's
-            // room - unless the device is going, when it's left
-            let full = match w.one_bucket(t, bucket, bucket_size) {
-                Ok(()) => false,
-                Err(e) if e.matches(Errcode::max_discards_in_flight) => true,
-                // restarts too: this bucket again
-                Err(e) => return Err(e),
-            };
-            let ca = full.then(|| fs.dev_get_ioref::<DevWriteRefKind>(bucket.inode as u32)).flatten();
-
-            // Reaped as we go: each holds its claim, and its io ref, till its
-            // bucket's marked free
-            t.ignore_restarts(|trans| {
-                if let Some(ca) = &ca {
-                    ca.discard_slot_wait(trans, false);
+        // First process any zoned physical zones explicitly queued for
+        // targeted re-check (e.g. after an open bucket/zone closed).
+        let mut recheck_zones = Vec::new();
+        {
+            let mut q = d.zoned_recheck.lock();
+            core::mem::swap(&mut *q, &mut recheck_zones);
+        }
+        let mut ret = Ok(());
+        for (idx, &dev_zone) in recheck_zones.iter().enumerate() {
+            let dev = (dev_zone >> 32) as u32;
+            let zone = dev_zone & 0xFFFF_FFFF;
+            ret = loop {
+                match trans.lockrestart_do(|t| w.recheck_zoned_zone(t, dev, zone)) {
+                    Err(e) if e.matches(Errcode::max_discards_in_flight) => {
+                        let Some(ca) = fs.dev_get_ioref::<DevWriteRefKind>(dev) else {
+                            break Ok(());
+                        };
+                        ca.discard_slot_wait(&trans, false);
+                    }
+                    r => break r,
                 }
-                w.reap(trans)
-            })?;
-            Ok(if ca.is_some() { LoopFlow::ContinueFrom(p) } else { LoopFlow::Continue })
-        });
+            };
+            ret = w.reap(&trans).and(ret);
+            if ret.is_err() {
+                for &rem in &recheck_zones[idx..] {
+                    d.enqueue_zoned_recheck((rem >> 32) as u32, rem & 0xFFFF_FFFF);
+                }
+                break;
+            }
+        }
+
+        // Snapshot resume cursor and rewind limit before opening the iterator:
+        // any key flushed into Btree::need_discard after this swap updates
+        // `min_pending_seq_plus1` for the next pass.
+        let pending_seq = d.take_pending_cursor();
+        let start_seq = match pending_seq {
+            Some(p) => d.cursor_seq.load(Ordering::Acquire).min(p),
+            None    => d.cursor_seq.load(Ordering::Acquire),
+        };
+        let rewind_limit = fs.journal.lock.rewind_seq_ondisk.get();
+        let mut first_retryable_seq: Option<u64> = None;
+
+        // need_discard, by the journal seq each bucket was emptied at, from
+        // start_seq up to the rewind limit on disk - flushed, and can no
+        // longer be rewound past.
+        if ret.is_ok() {
+            let mut iter = BtreeIter::new(&trans, Btree::need_discard,
+                                          pos(start_seq, 0), BtreeIterFlags::empty());
+            ret = iter.for_each(&trans, |t, _, k| {
+                let journal_seq = k.k.p.inode;
+                let p = k.k.p;
+                let bucket = u64_to_bucket(p.offset);
+                let bucket_size = dev_bucket_size(fs, bucket.inode);
+
+                if journal_seq >= rewind_limit {
+                    return Ok(LoopFlow::Break(()));
+                }
+
+                if last != Some(p) {
+                    s.write(|s| s.n[DiscardCount::seen] += bucket_size);
+                }
+                last = Some(p);
+
+                // Refused for its device's limit: the bucket again, once there's
+                // room - unless the device is going, when it's left
+                let full = match w.one_bucket(t, bucket, bucket_size) {
+                    Ok(BucketOutcome::Done) => false,
+                    Ok(BucketOutcome::RetryLater) => {
+                        first_retryable_seq = Some(first_retryable_seq.map_or(journal_seq, |x| x.min(journal_seq)));
+                        false
+                    }
+                    Err(e) if e.matches(Errcode::max_discards_in_flight) => true,
+                    // restarts too: this bucket again
+                    Err(e) => return Err(e),
+                };
+                let ca = full.then(|| fs.dev_get_ioref::<DevWriteRefKind>(bucket.inode as u32)).flatten();
+
+                // Reaped as we go: each holds its claim, and its io ref, till its
+                // bucket's marked free
+                t.ignore_restarts(|trans| {
+                    if let Some(ca) = &ca {
+                        ca.discard_slot_wait(trans, false);
+                    }
+                    w.reap(trans)
+                })?;
+                Ok(if ca.is_some() { LoopFlow::ContinueFrom(p) } else { LoopFlow::Continue })
+            });
+        }
 
         ret = w.finish(&trans).and(ret);
 
-        // Calculated whatever the pass's result, for to_text; acted on only
-        // if it went well
-        let start = last.unwrap_or(POS_MIN);
+        if ret.is_ok() {
+            let next_cursor = first_retryable_seq.unwrap_or(rewind_limit);
+            d.cursor_seq.store(next_cursor, Ordering::Release);
+        }
+
+        // Start release walk directly at rewind_limit so we never re-scan old
+        // pinned zoned sub-buckets (< rewind_limit) when `last` is None.
+        let start = pos(rewind_limit, 0);
         let (r, walked) = calculate_discard_sectors_to_release(&trans, &s.read(), start, awaited);
         s.write(|s| s.r = r);
         if let Err(e) = ret.and(walked) {
@@ -932,11 +1190,18 @@ pub(crate) fn do_discards_fast(ca: &Dev) {
         // loop, as a while let's would be: the alloc trigger takes it to
         // queue a bucket, in a commit holding btree locks this would wait on
         let Some(bucket) = ca.discard_fast.lock().pop() else { break };
-        let bucket = pos(ca.dev_idx.into(), bucket);
+        let bucket_pos = pos(ca.dev_idx.into(), bucket);
         ret = loop {
-            match trans.lockrestart_do(|t| w.one_bucket(t, bucket, ca.mi.get().bucket_size.into())) {
+            match trans.lockrestart_do(|t| w.one_bucket(t, bucket_pos, ca.mi.get().bucket_size.into())) {
                 Err(e) if e.matches(Errcode::max_discards_in_flight) => ca.discard_slot_wait(&trans, true),
-                r => break r,
+                Ok(BucketOutcome::RetryLater) => {
+                    if ca.zoned_sub_per_zone() <= 1 {
+                        fs.discards.rewind_cursor(0);
+                    }
+                    break Ok(());
+                }
+                Ok(BucketOutcome::Done) => break Ok(()),
+                Err(e) => break Err(e),
             }
         };
         ret = w.reap(&trans).and(ret);
@@ -959,6 +1224,8 @@ pub(crate) fn do_discards_fast(ca: &Dev) {
 /// or the open bucket's close, if it was emptied while open.
 pub(crate) fn fast_discard_bucket_add(ca: &Dev, bucket: u64) {
     if ca.discard_fast.lock().push(bucket).is_err() {
+        ca.fs().discards.rewind_cursor(0);
+        ca.fs().do_discards_async();
         return;
     }
     if dev_is_rw(ca) {
@@ -1125,5 +1392,48 @@ impl Fs {
         for ca in self.members() {
             ca.do_invalidates();
         }
+    }
+}
+
+/// Lock-free monotonic minimum encoder storing `seq + 1` (`0` = empty).
+fn rewind_min_seq_plus1(slot: &AtomicU64, seq: u64) {
+    let target = seq.saturating_add(1);
+    let mut cur = slot.load(Ordering::Acquire);
+    loop {
+        if cur != 0 && cur <= target {
+            return;
+        }
+        match slot.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn take_min_seq_plus1(slot: &AtomicU64) -> Option<u64> {
+    slot.swap(0, Ordering::AcqRel).checked_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discard_cursor_pending_min_handles_zero_and_monotonicity() {
+        let slot = AtomicU64::new(0);
+        assert_eq!(take_min_seq_plus1(&slot), None);
+
+        rewind_min_seq_plus1(&slot, 500);
+        rewind_min_seq_plus1(&slot, 800);
+        rewind_min_seq_plus1(&slot, 300);
+        assert_eq!(take_min_seq_plus1(&slot), Some(300));
+        assert_eq!(take_min_seq_plus1(&slot), None);
+
+        // seq = 0 must encode distinctly from empty (0)
+        rewind_min_seq_plus1(&slot, 42);
+        rewind_min_seq_plus1(&slot, 0);
+        rewind_min_seq_plus1(&slot, 10);
+        assert_eq!(take_min_seq_plus1(&slot), Some(0));
+        assert_eq!(take_min_seq_plus1(&slot), None);
     }
 }

@@ -368,6 +368,7 @@ impl StateLockWrite<'_> {
 
         /* copygc was started before recovery, and waits for BCH_FS_rw: */
         fs.copygc_wakeup();
+        fs.discards.reset_cursor();
         fs.do_discards_async();
         fs.do_invalidates();
         fs.do_stripe_deletes();

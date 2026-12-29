@@ -1035,6 +1035,8 @@ impl Fs {
     }
 
     fn open_bucket_close_complete_inner(&self, o: &OpenBucketSlot, counted: DataType, fast: bool) {
+        let dev = o.id().dev();
+        let bucket = o.id().bucket();
         {
             let a = &self.allocator;
             let mut g = a.freelist_lock.lock();
@@ -1044,6 +1046,12 @@ impl Fs {
             o.freelist.set(free.open_buckets_freelist);
             free.open_buckets_freelist = Some(o.idx());
             *nr.open_buckets_nr_free.place() += 1;
+        }
+        {
+            let rcu = read_lock();
+            if let Some(ca) = self.dev_rcu(dev.into(), &rcu) {
+                ca.zoned_notify_discard_bucket_closed(bucket);
+            }
         }
         // emptied while open: discards_wanted() didn't count it till now
         if counted == DataType::need_discard && !fast {

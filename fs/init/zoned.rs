@@ -4,7 +4,7 @@
 //! sub-bucket sequential zone allocation, asynchronous zone close/pad/finish
 //! worker, mount-time WP reconciliation, and observability (sysfs / debugfs).
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use core::sync::atomic::{fence, AtomicU32, AtomicU8, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
 
 use pin_init::Zeroable;
 
@@ -41,6 +41,15 @@ pub const ZONE_FLAG_QUARANTINE: u8 = 1 << 3;
 /// `zoned_sub_reclaim_idle_open_zone()` so a single stale zone can never
 /// poison global open-zone packing.
 pub const ZONE_FLAG_FINISH_HINT: u8 = 1 << 4;
+/// Physical zone (in `sub_buckets_per_zone > 1` mode) was scanned by
+/// `do_discards` and still has at least one live sub-bucket; skip redundant
+/// full-zone `Btree::alloc` scans until a sub-bucket in this zone transitions
+/// to empty (`need_discard` / `free`).
+pub const ZONE_FLAG_DISCARD_SKIP: u8 = 1 << 5;
+/// Physical zone had all sub-buckets empty and past journal rewind except an
+/// open sub-bucket or in-flight reset; the close/reset-done path enqueues the
+/// zone for targeted discard re-check and wakes `do_discards_async()`.
+pub const ZONE_FLAG_DISCARD_WAIT_CLOSE: u8 = 1 << 6;
 
 /// Lock-free open-zone slot table capacity (covers typical `max_open_zones`
 /// up to 128 in O(open_zones) without scanning 100k+ zones; overflow falls
@@ -166,6 +175,56 @@ impl DevZoned {
         if let Some(f) = self.zone_flags.get(zone as usize) {
             f.fetch_and(!ZONE_FLAG_FINISH_HINT, Relaxed);
         }
+    }
+
+    #[inline]
+    pub fn zone_discard_skip(&self, zone: u64) -> bool {
+        self.zone_flags.get(zone as usize).is_some_and(|f| {
+            f.load(Acquire) & ZONE_FLAG_DISCARD_SKIP != 0
+        })
+    }
+
+    #[inline]
+    pub fn zone_set_discard_skip(&self, zone: u64) {
+        if let Some(f) = self.zone_flags.get(zone as usize) {
+            f.fetch_or(ZONE_FLAG_DISCARD_SKIP, SeqCst);
+        }
+    }
+
+    #[inline]
+    pub fn zone_clear_discard_skip(&self, zone: u64) {
+        if let Some(f) = self.zone_flags.get(zone as usize) {
+            f.fetch_and(!ZONE_FLAG_DISCARD_SKIP, SeqCst);
+        }
+    }
+
+    pub fn zone_clear_all_discard_skip(&self) {
+        for f in &self.zone_flags {
+            if (f.load(Relaxed) & ZONE_FLAG_DISCARD_SKIP) != 0 {
+                f.fetch_and(!ZONE_FLAG_DISCARD_SKIP, SeqCst);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn zone_set_discard_wait_close(&self, zone: u64) {
+        if let Some(f) = self.zone_flags.get(zone as usize) {
+            f.fetch_or(ZONE_FLAG_DISCARD_WAIT_CLOSE, SeqCst);
+        }
+    }
+
+    #[inline]
+    pub fn zone_clear_discard_wait_close(&self, zone: u64) {
+        if let Some(f) = self.zone_flags.get(zone as usize) {
+            f.fetch_and(!ZONE_FLAG_DISCARD_WAIT_CLOSE, SeqCst);
+        }
+    }
+
+    #[inline]
+    pub fn zone_take_discard_wait_close(&self, zone: u64) -> bool {
+        self.zone_flags.get(zone as usize).is_some_and(|f| {
+            (f.fetch_and(!ZONE_FLAG_DISCARD_WAIT_CLOSE, SeqCst) & ZONE_FLAG_DISCARD_WAIT_CLOSE) != 0
+        })
     }
 
     /// Collect all currently-idle hardware-open SWR zones (`ZONE_OPEN && !OPEN && !RESETTING`)
@@ -847,6 +906,38 @@ impl Dev {
         } else {
             self.zoned_open_zone_wake(z);
         }
+        self.zoned_notify_discard_zone_closed(zone as u64);
+    }
+
+    /// Clear `ZONE_FLAG_DISCARD_SKIP` for the physical zone owning sub-bucket @b
+    /// when @b transitions to empty (`need_discard` or `free`).
+    #[inline]
+    pub fn zoned_clear_discard_skip_bucket(&self, b: u64) {
+        if let Some(z) = self.zoned().filter(|z| z.sub_buckets_per_zone > 1) {
+            z.zone_clear_discard_skip(z.bucket_to_zone(b));
+        }
+    }
+
+    /// Notify the discard worker if @zone was waiting on an open sub-bucket or
+    /// reset-in-flight to finish before issuing `REQ_OP_ZONE_RESET`.
+    #[inline]
+    pub fn zoned_notify_discard_zone_closed(&self, zone: u64) {
+        let Some(z) = self.zoned().filter(|z| z.sub_buckets_per_zone > 1) else {
+            return;
+        };
+        fence(SeqCst);
+        if z.zone_take_discard_wait_close(zone) {
+            let fs = self.fs();
+            fs.discards.enqueue_zoned_recheck(self.dev_idx.into(), zone);
+            fs.do_discards_async();
+        }
+    }
+
+    #[inline]
+    pub fn zoned_notify_discard_bucket_closed(&self, b: u64) {
+        if let Some(z) = self.zoned().filter(|z| z.sub_buckets_per_zone > 1) {
+            self.zoned_notify_discard_zone_closed(z.bucket_to_zone(b));
+        }
     }
 
     /// Advance WP after a full sub-bucket (`written == sub_cap`) was written.
@@ -875,6 +966,7 @@ impl Dev {
                 self.zoned_open_zone_wake(z);
             }
             self.fs().zoned_maybe_auto_defrag(self);
+            self.zoned_notify_discard_zone_closed(zone as u64);
             return false;
         }
         let cell = &z.zone_sub[zone];
@@ -886,6 +978,7 @@ impl Dev {
             }
         }
         self.zoned_open_zone_wake(z);
+        self.zoned_notify_discard_zone_closed(zone as u64);
         false
     }
 
@@ -909,6 +1002,7 @@ impl Dev {
             } else {
                 self.zoned_open_zone_wake(z);
             }
+            self.zoned_notify_discard_zone_closed(zone as u64);
             return;
         }
         loop {
@@ -919,6 +1013,7 @@ impl Dev {
             }
         }
         self.zoned_open_zone_wake(z);
+        self.zoned_notify_discard_zone_closed(zone as u64);
     }
 
     /// Complete `ZoneCloseAction::Finish` / `FinishQuarantine` for physical zone of @b.
@@ -937,6 +1032,7 @@ impl Dev {
         } else {
             self.zoned_open_zone_wake(z);
         }
+        self.zoned_notify_discard_zone_closed(zone as u64);
     }
 
     /// Mark physical @zone as resetting if no sub-bucket in it is open or resetting.
@@ -967,6 +1063,8 @@ impl Dev {
         if ok {
             z.open_slot_remove(zone as u32);
             z.zone_clear_finish_hint(zone);
+            z.zone_clear_discard_skip(zone);
+            z.zone_clear_discard_wait_close(zone);
             let prev = cell.swap(0, AcqRel);
             if (prev & SUB_STATE_ZONE_OPEN) != 0 {
                 self.zoned_open_zone_put();
@@ -975,6 +1073,7 @@ impl Dev {
             }
         } else {
             cell.fetch_and(!SUB_STATE_RESETTING, AcqRel);
+            self.zoned_notify_discard_zone_closed(zone);
         }
     }
 
@@ -1018,9 +1117,16 @@ impl Dev {
         };
         z.open_slot_remove(zone as u32);
         z.zone_clear_finish_hint(zone);
+        z.zone_clear_discard_skip(zone);
         let prev = cell.swap(z.sub_buckets_per_zone, AcqRel);
         if (prev & SUB_STATE_ZONE_OPEN) != 0 {
             self.zoned_open_zone_put();
+        }
+        if ok {
+            z.zone_clear_discard_wait_close(zone);
+            fs.discards.enqueue_zoned_recheck(self.dev_idx.into(), zone);
+        } else {
+            self.zoned_notify_discard_zone_closed(zone);
         }
         ok
     }
@@ -1074,6 +1180,7 @@ impl Dev {
             if (prev & SUB_STATE_ZONE_OPEN) != 0 {
                 self.zoned_open_zone_put();
             }
+            self.zoned_notify_discard_zone_closed(zone);
             return true;
         }
         false
@@ -1864,5 +1971,28 @@ mod zoned_packing_tests {
         let s0 = dz.open_zone_seq.load(Acquire);
         dz.bump_open_zone_seq();
         assert_eq!(dz.open_zone_seq.load(Acquire), s0.wrapping_add(1));
+    }
+
+    #[test]
+    fn discard_skip_and_wait_close_flags_isolated() {
+        let dz = make_test_zoned(16, 2, 128);
+        assert!(!dz.zone_discard_skip(4));
+        dz.zone_set_discard_skip(4);
+        assert!(dz.zone_discard_skip(4));
+        assert!(!dz.zone_discard_skip(5));
+
+        dz.zone_set_discard_wait_close(4);
+        assert!(dz.zone_discard_skip(4));
+        assert!(dz.zone_take_discard_wait_close(4));
+        assert!(!dz.zone_take_discard_wait_close(4));
+        assert!(dz.zone_discard_skip(4));
+
+        dz.zone_set_discard_skip(7);
+        dz.zone_clear_discard_skip(4);
+        assert!(!dz.zone_discard_skip(4));
+        assert!(dz.zone_discard_skip(7));
+
+        dz.zone_clear_all_discard_skip();
+        assert!(!dz.zone_discard_skip(7));
     }
 }
