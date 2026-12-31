@@ -366,6 +366,18 @@ pub enum DataOp {
     drop_extra_replicas = 4,
 }
 
+/// Scrub only the half-open sector range [start_pos.offset, end_pos.offset).
+/// When end_pos.offset == 0, scrubs through the end of the device.
+pub const BCH_DATA_SCRUB_RANGE: u32 = 1 << 0;
+/// Skip the upfront synchronous write-buffer / interior-update flushes (keep
+/// only move_data_phys's lightweight tryflush) so continuous small-slice scrubs
+/// do not stall foreground btree traffic.
+pub const BCH_DATA_SCRUB_NO_FLUSH: u32 = 1 << 1;
+/// Pace scrub reads in-kernel to `IoctlDataScrub::rate_limit_bps` bytes/sec.
+pub const BCH_DATA_SCRUB_RATELIMIT: u32 = 1 << 2;
+pub const BCH_DATA_SCRUB_VALID_FLAGS: u32 =
+    BCH_DATA_SCRUB_RANGE | BCH_DATA_SCRUB_NO_FLUSH | BCH_DATA_SCRUB_RATELIMIT;
+
 /*
  * BCH_IOCTL_DATA: operations that walk and manipulate filesystem data (e.g.
  * scrub, rereplicate, migrate).
@@ -394,7 +406,8 @@ nest! {
             pub scrub: pub struct IoctlDataScrub {
                 pub dev: u32,
                 pub data_types: DataTypes,
-                pub _pad: [u64; 7],
+                pub rate_limit_bps: u64,
+                pub _pad: [u64; 6],
             },
             #>[repr(C)]
             pub migrate: pub struct IoctlDataMigrate {
@@ -409,6 +422,9 @@ nest! {
         },
     }
 }
+
+const _: () = assert!(core::mem::size_of::<IoctlDataScrub>() == 64);
+const _: () = assert!(core::mem::size_of::<IoctlDataArgs>() == 64);
 
 impl IoctlData {
     /// The scrub op's arguments.

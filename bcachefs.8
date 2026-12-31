@@ -642,13 +642,26 @@ Sort flat output.
 .El
 .Sh Commands for managing filesystem data
 .Bl -tag -width Ds
-.It Nm Ic scrub Oo Fl m | Fl -metadata Oc Ar filesystem
+.It Nm Ic scrub Oo Fl m | Fl -metadata Oc Oo Fl -continuous Oc Oo Fl -period Ar duration Oc Ar filesystem
 Verify checksums and correct errors, if possible.
 When scrub finds checksum errors, affected file paths are currently reported in
 the kernel log.
 .Bl -tag -width Ds
 .It Fl m , Fl -metadata
 Check metadata only
+.It Fl -start-sector Ar N , Fl -end-sector Ar N
+Scrub only the half-open 512-byte sector range [start, end)
+.It Fl -rate-limit Ar bytes/s
+Pace in-kernel scrub reads per device (e.g. 2M, 512K)
+.It Fl -no-flush
+Skip upfront synchronous write-buffer / interior-update flushes
+.It Fl -continuous
+Run continuously in low-rate sliced background mode with persisted per-device
+cursors, foreground I/O congestion backoff, and uniform pacing over
+.Fl -period
+(default 60d)
+.It Fl -status Op Fl -json
+Display persisted continuous scrub progress and exit
 .El
 .It Nm Ic reconcile Ic status Op Fl t Ar type Ns Op , Ns Ar ...
 .Op Ar filesystem

@@ -39,7 +39,8 @@ use core::ops::ControlFlow;
 use core::pin::Pin;
 use core::sync::atomic::Ordering::Relaxed;
 use crate::alloc::{accounting, accounting_mem, buckets::DevUsageFull};
-use crate::bcachefs_ioctl::{BCH_IOCTL_DATA, BCH_IOCTL_DEV_USAGE, BCH_IOCTL_DEV_USAGE_V2,
+use crate::bcachefs_ioctl::{BCH_DATA_SCRUB_RANGE, BCH_DATA_SCRUB_VALID_FLAGS,
+    BCH_IOCTL_DATA, BCH_IOCTL_DEV_USAGE, BCH_IOCTL_DEV_USAGE_V2,
     BCH_IOCTL_DISK_ADD, BCH_IOCTL_DISK_ADD_v2, BCH_IOCTL_DISK_GET_IDX, BCH_IOCTL_DISK_OFFLINE,
     BCH_IOCTL_DISK_OFFLINE_v2, BCH_IOCTL_DISK_ONLINE, BCH_IOCTL_DISK_ONLINE_v2,
     BCH_IOCTL_DISK_REMOVE, BCH_IOCTL_DISK_REMOVE_v2, BCH_IOCTL_DISK_RESIZE,
@@ -725,12 +726,23 @@ impl FileOps for DataJob {
             if DataOp(self.arg.op.into()) == DataOp::scrub {
                 let scrub = self.arg.scrub();
                 if let Some(ca) = fs.dev_get(scrub.dev) {
-                    let mut u = DevUsageFull::default();
-                    ca.usage_full_read_fast_into(&mut u);
-                    p.sectors_total = DataType::ALL.iter().copied()
-                        .filter(|&t| t >= DataType::btree && scrub.data_types.has(t))
-                        .map(|t| u.d[t].sectors)
-                        .sum();
+                    if (self.arg.flags & BCH_DATA_SCRUB_RANGE) != 0 {
+                        let dev_sectors = ca.bucket_to_sector(ca.mi.get().nbuckets);
+                        let start = self.arg.start_pos.offset.min(dev_sectors);
+                        let end = if self.arg.end_pos.offset == 0 {
+                            dev_sectors
+                        } else {
+                            self.arg.end_pos.offset.min(dev_sectors)
+                        };
+                        p.sectors_total = end.saturating_sub(start);
+                    } else {
+                        let mut u = DevUsageFull::default();
+                        ca.usage_full_read_fast_into(&mut u);
+                        p.sectors_total = DataType::ALL.iter().copied()
+                            .filter(|&t| t >= DataType::btree && scrub.data_types.has(t))
+                            .map(|t| u.d[t].sectors)
+                            .sum();
+                    }
                 }
             } else {
                 p.sectors_total = fs.usage_read_short().used;
@@ -764,7 +776,11 @@ fn data(fs: &Fs, arg: IoctlData) -> Result<i32, BchError> {
         return fs.throw(Errcode::EPERM_non_admin);
     }
 
-    if DataOp(arg.op.into()).known().is_none() || arg.flags != 0 {
+    let valid_flags = match DataOp(arg.op.into()) {
+        DataOp::scrub => BCH_DATA_SCRUB_VALID_FLAGS,
+        _ => 0,
+    };
+    if DataOp(arg.op.into()).known().is_none() || (arg.flags & !valid_flags) != 0 {
         return fs.throw(Errcode::EINVAL_ioctl_data_bad_op);
     }
 

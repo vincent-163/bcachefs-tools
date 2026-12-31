@@ -34,7 +34,7 @@ use crate::fs::{Fs, FsFlag};
 use crate::util::projections::Volatile;
 use crate::util::alloc::AllocError;
 use crate::util::maybe_rcu_alloc::MaybeRcuAlloc;
-use crate::os::kernel::WRITE;
+use crate::os::kernel::{ktime_get_ns, msecs_to_jiffies, NSEC_PER_SEC, WRITE};
 use crate::os::kthread::{self, Daemon};
 use crate::util::task::{waiter, SingleThreadQueue};
 use crate::util::sleep::Sleep;
@@ -157,6 +157,13 @@ pub fn key_sectors(fs: &Fs, k: BkeySC<'_>) -> u64 {
  * in_flight. Moving::flush_all() waits for the counters to drain, and
  * MovingCtxt's drop asserts they have, then waits in_flight's refs out.
  */
+#[derive(Clone, Copy)]
+struct BpsPacer {
+    rate_bps: u64,
+    start_ns: u64,
+    burst_ns: u64,
+}
+
 #[pin_data]
 pub struct Moving<'a> {
     trans:          TransGuard<'a>,
@@ -164,6 +171,7 @@ pub struct Moving<'a> {
     /* What it runs out of, whose stop its ratelimit() sees */
     daemon:         Option<&'a Daemon>,
     stats:          Cell<&'a MoveStats>,
+    bps_pacer:      Cell<Option<BpsPacer>>,
 
     #[pin]
     shared:         MovingShared,
@@ -340,6 +348,7 @@ impl<'a> MovingCtxt<'a> {
             wait_on_copygc,
             daemon,
             stats:          Cell::new(stats),
+            bps_pacer:      Cell::new(None),
             shared <- MovingShared::init(runq, wp),
         }? BchError);
         Ok(MovingCtxt(MaybeRcuAlloc::new(init)?))
@@ -391,6 +400,57 @@ impl<'a> Moving<'a> {
         &self.shared.io
     }
 
+    pub fn set_rate_limit_bps(&self, rate_bps: u64) {
+        if rate_bps == 0 {
+            self.bps_pacer.set(None);
+        } else {
+            self.bps_pacer.set(Some(BpsPacer {
+                rate_bps,
+                start_ns: ktime_get_ns(),
+                burst_ns: 50_000_000, // 50ms micro-burst allowance
+            }));
+        }
+    }
+
+    fn pace_bps(&self, pacer: BpsPacer) -> Result<(), BchError> {
+        let fs = self.trans().fs();
+        self.reap();
+        let done_bytes = self.stats().sectors_seen().saturating_mul(512);
+        if done_bytes == 0 {
+            return Ok(());
+        }
+        let target_ns = ((done_bytes as u128)
+            .saturating_mul(NSEC_PER_SEC as u128)
+            / (pacer.rate_bps as u128))
+            .min(u64::MAX as u128) as u64;
+
+        loop {
+            if self.daemon().is_some_and(Daemon::should_stop) {
+                return fs.throw(Errcode::kthread_cancelled);
+            }
+            if fs.flags.get(FsFlag::going_ro) {
+                return fs.throw(Errcode::erofs_no_writes_moving_ratelimit);
+            }
+
+            let elapsed_ns = ktime_get_ns().saturating_sub(pacer.start_ns);
+            if target_ns <= elapsed_ns.saturating_add(pacer.burst_ns) {
+                return Ok(());
+            }
+
+            self.trans().unlock_long();
+            let ahead_ms = ((target_ns - elapsed_ns) / 1_000_000).clamp(1, 250) as u32;
+            let jiffies = (msecs_to_jiffies(ahead_ms) as usize).max(1);
+            if let Some(daemon) = self.daemon() {
+                daemon.sleep_jiffies(jiffies);
+            } else {
+                crate::os::sched::schedule_timeout(jiffies as _);
+            }
+            if kthread::freezing() {
+                kthread::try_to_freeze();
+            }
+        }
+    }
+
     /// Wait until fewer than the filesystem's limits are in flight - and, if
     /// it waits on copygc, until copygc isn't running: errors if the
     /// filesystem's going read-only, or its daemon's stopping.
@@ -415,6 +475,9 @@ impl<'a> Moving<'a> {
         let limit = Limit::moves(fs);
         let io = self.io();
         self.wait_until(|| io.iter().all(|n| n.under(limit)).then_some(()));
+        if let Some(pacer) = self.bps_pacer.get() {
+            self.pace_bps(pacer)?;
+        }
         Ok(())
     }
 

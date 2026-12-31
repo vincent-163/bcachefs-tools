@@ -46,8 +46,8 @@ use crate::util::errno::Errno;
 use crate::data::{ec::format::Stripe, extents_format::BtreePtrV2};
 
 use crate::alloc::write_point::WritePointSpecifier;
-use crate::bcachefs_ioctl::{DataOp, DataProgressDataTypeSpecial, IoctlData,
-    IoctlDataScrub};
+use crate::bcachefs_ioctl::{BCH_DATA_SCRUB_NO_FLUSH, BCH_DATA_SCRUB_RANGE,
+    BCH_DATA_SCRUB_RATELIMIT, DataOp, DataProgressDataTypeSpecial, IoctlData, IoctlDataScrub};
 use crate::btree::bbpos::Bbpos;
 use crate::data::extents::{ExtentPtrDecoded, ReadFlags};
 use crate::data::reconcile::trigger::{PerSnapshotIoOpts, SetNeedsReconcileCtx};
@@ -408,8 +408,21 @@ impl Moving<'_> {
         let ca = fs.dev_get(w.dev);
 
         let end = ca.as_ref().map_or(w.end, |ca| w.end.min(ca.bucket_to_sector(ca.mi.get().nbuckets)));
+        if w.start >= end {
+            return Ok(());
+        }
         let shift = fs.sb.extent_bp_shift.get();
-        let bp_end = pos(bp_dev, end << shift);
+        let bp_start_off = if shift >= 64 || w.start > (u64::MAX >> shift) {
+            return Ok(());
+        } else {
+            w.start << shift
+        };
+        let bp_end_off = if shift >= 64 || end > (u64::MAX >> shift) {
+            u64::MAX
+        } else {
+            (end << shift).saturating_sub(1)
+        };
+        let bp_end = pos(bp_dev, bp_end_off);
 
         let mut walker = PhysWalker {
             mover:        Mover { moving: self, bucket, name, pred },
@@ -420,7 +433,7 @@ impl Moving<'_> {
             stripe_scrubbed: None,
         };
 
-        let mut bp_iter = BtreeIter::new(trans, Btree::backpointers, pos(bp_dev, w.start << shift),
+        let mut bp_iter = BtreeIter::new(trans, Btree::backpointers, pos(bp_dev, bp_start_off),
                                          BtreeIterFlags::empty());
 
         match trans.write_buffer_tryflush() {
@@ -499,17 +512,36 @@ impl Moving<'_> {
 
 /// Scrub: one replica on @arg's device read and checked - of a btree node,
 /// any; of an extent, a checksummed one.
-fn scrub(fs: &Fs, me: &Daemon, stats: &MoveStats, arg: IoctlDataScrub) -> Result<(), BchError> {
+fn scrub(fs: &Fs, me: &Daemon, stats: &MoveStats, op: &IoctlData, arg: IoctlDataScrub)
+    -> Result<(), BchError>
+{
     let ctxt = MovingCtxt::new(fs, stats, WritePointSpecifier::hashed(current_id()), false, Some(me))?;
     stats.at.data_type.set(DataType(DataProgressDataTypeSpecial::DATA_PROGRESS_DATA_TYPE_phys.0));
 
-    let _ = ctxt.trans().write_buffer_flush_sync();
+    let no_flush = (op.flags & BCH_DATA_SCRUB_NO_FLUSH) != 0;
+    if !no_flush {
+        let _ = ctxt.trans().write_buffer_flush_sync();
+    }
+    if (op.flags & BCH_DATA_SCRUB_RATELIMIT) != 0 && arg.rate_limit_bps > 0 {
+        ctxt.set_rate_limit_bps(arg.rate_limit_bps);
+    }
+
+    let (start, end) = if (op.flags & BCH_DATA_SCRUB_RANGE) != 0 {
+        let s = op.start_pos.offset;
+        let e = if op.end_pos.offset == 0 { u64::MAX } else { op.end_pos.offset };
+        (s, e)
+    } else {
+        (0, u64::MAX)
+    };
+    if start >= end {
+        return Ok(());
+    }
 
     let dev = arg.dev;
     let w = PhysWalk {
         data_types:     arg.data_types,
         verify_stripes: true,
-        ..PhysWalk::new(dev, 0, u64::MAX)
+        ..PhysWalk::new(dev, start, end)
     };
     ctxt.move_data_phys(None, &w, "scrub_pred", &mut |t, _, k, _, data_opts| {
         if !k.is::<BtreePtrV2>() {
@@ -538,8 +570,10 @@ pub fn data_job(fs: &Fs, me: &Daemon, stats: &MoveStats, op: &IoctlData) -> Resu
         DataOp::scrub => {
             // so tests don't fail spuriously: every btree node that needs
             // repair is seen
-            fs.btree_interior_updates_flush();
-            scrub(fs, me, stats, op.scrub())
+            if (op.flags & BCH_DATA_SCRUB_NO_FLUSH) == 0 {
+                fs.btree_interior_updates_flush();
+            }
+            scrub(fs, me, stats, op, op.scrub())
         }
         _ => fs.throw(err::EINVAL_data_job_op),
     }
