@@ -483,6 +483,18 @@ impl TransAttempt<'_, '_> {
            (req.data_type == DataType::btree && (!ca.zoned_btree_uses_swr() || self.fs().flags.get(crate::fs::FsFlag::going_ro))) {
             return Ok(None);
         }
+        if req.data_type == DataType::btree &&
+           req.watermark < Watermark::interior_updates &&
+           let Some(z) = ca.zoned()
+        {
+            let reclaim_limit = crate::alloc::foreground::zoned_open_zones_limit(
+                z.effective_max_open,
+                Watermark::reclaim,
+            );
+            if reclaim_limit != 0 && z.open_zones.load(Acquire) > reclaim_limit {
+                return Ok(None);
+            }
+        }
         let (range_min, range_max) = ca.alloc_bucket_range(req.data_type);
         if range_min >= range_max {
             return Ok(None);

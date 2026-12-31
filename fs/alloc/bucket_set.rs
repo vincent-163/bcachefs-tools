@@ -57,13 +57,36 @@ impl AllocRequest<'_, '_> {
             self.flags.contains(WriteFlags::cached) || ec || durability == 0
     }
 
+    /// True if `ob` sits on a zoned SWR device where `Watermark::interior_updates`
+    /// has dipped into its exclusive top open-zone reserve (above `reclaim`'s
+    /// limit), so lower-watermark `btree` allocations must not piggyback on an
+    /// escape bucket in `WritePoint::BTREE` / `open_buckets_partial` and pin it
+    /// at the back of `interior_updates.unwritten`.
+    ///
+    /// User-data (`DataType::user`) buckets are never blocked here: reusing an
+    /// already-open user bucket helps fill and close open zones faster.
+    fn zoned_watermark_exceeded(&self, ob: &OpenBucketRef) -> bool {
+        use crate::alloc::foreground::{zoned_open_zones_limit, Watermark as wm};
+        if self.data_type != crate::format::DataType::btree || self.watermark >= wm::interior_updates {
+            return false;
+        }
+        let ca = ob.ca();
+        if !ca.is_swr_bucket(ob.id().bucket()) {
+            return false;
+        }
+        let Some(z) = ca.zoned() else { return false };
+        let reclaim_limit = zoned_open_zones_limit(z.effective_max_open, wm::reclaim);
+        reclaim_limit != 0 && z.open_zones.load(core::sync::atomic::Ordering::Acquire) > reclaim_limit
+    }
+
     /// Whether the open bucket @ob - a write point's, or the partial list's
     /// - will do for it: on a device it may use, of its data type, erasure
     /// coded as it is.
     fn want_bucket(&self, ob: &OpenBucketRef) -> bool {
         self.devs_may_alloc[usize::from(ob.id().dev())] &&
             ob.data_type.get() == self.data_type.0 as u8 &&
-            self.bits.ec() == !ob.ec.load(Relaxed).is_null()
+            self.bits.ec() == !ob.ec.load(Relaxed).is_null() &&
+            !self.zoned_watermark_exceeded(ob)
     }
 }
 

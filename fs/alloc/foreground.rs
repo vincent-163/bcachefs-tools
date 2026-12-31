@@ -776,10 +776,10 @@ pub(crate) fn zoned_open_zones_limit(effective_max_open: u32, watermark: Waterma
     }
     let reserved = match watermark {
         w::interior_updates        => 0,
-        w::reclaim                 => (effective_max_open / 8).clamp(1, 8),
-        w::btree | w::btree_copygc => (effective_max_open / 6).clamp(1, 12),
-        w::copygc                  => (effective_max_open / 4).clamp(1, 16),
-        _                          => (effective_max_open / 3).clamp(1, 24),
+        w::reclaim                 => (effective_max_open / 4).clamp(1, 8),
+        w::btree | w::btree_copygc => (effective_max_open * 5 / 16).clamp(1, 12),
+        w::copygc                  => (effective_max_open * 3 / 8).clamp(1, 16),
+        _                          => (effective_max_open * 7 / 16).clamp(1, 24),
     };
     effective_max_open.saturating_sub(reserved).max(1)
 }
@@ -1785,7 +1785,7 @@ mod zoned_budget_tests {
         assert_eq!(zoned_open_zones_limit(0, Watermark::normal), 0);
         assert_eq!(zoned_open_zones_limit(1, Watermark::normal), 1);
 
-        for max in [2u32, 4, 8, 14, 32, 64, 128] {
+        for max in [2u32, 4, 6, 8, 14, 16, 32, 64, 128] {
             let l_normal = zoned_open_zones_limit(max, Watermark::normal);
             let l_copygc = zoned_open_zones_limit(max, Watermark::copygc);
             let l_btree = zoned_open_zones_limit(max, Watermark::btree);
@@ -1800,9 +1800,15 @@ mod zoned_budget_tests {
             assert_eq!(l_interior, max);
         }
 
-        assert_eq!(zoned_open_zones_limit(64, Watermark::normal), 43);
+        assert_eq!(zoned_open_zones_limit(32, Watermark::normal), 18);
+        assert_eq!(zoned_open_zones_limit(32, Watermark::copygc), 20);
+        assert_eq!(zoned_open_zones_limit(32, Watermark::btree), 22);
+        assert_eq!(zoned_open_zones_limit(32, Watermark::reclaim), 24);
+        assert_eq!(zoned_open_zones_limit(32, Watermark::interior_updates), 32);
+
+        assert_eq!(zoned_open_zones_limit(64, Watermark::normal), 40);
         assert_eq!(zoned_open_zones_limit(64, Watermark::copygc), 48);
-        assert_eq!(zoned_open_zones_limit(64, Watermark::btree), 54);
+        assert_eq!(zoned_open_zones_limit(64, Watermark::btree), 52);
         assert_eq!(zoned_open_zones_limit(64, Watermark::reclaim), 56);
         assert_eq!(zoned_open_zones_limit(64, Watermark::interior_updates), 64);
     }

@@ -198,9 +198,14 @@ fn write_update_key(t: &TransAttempt<'_, '_>, key: &NodeKey, failed: &IoFailures
         n.set_needs_reconcile(t, None, &opts, SetNeedsReconcileCtx::SET_NEEDS_RECONCILE_opt_change, 0)?;
     }
 
+    let watermark = if fs.feature(crate::format::SbFeature::zoned) {
+        Watermark::reclaim
+    } else {
+        Watermark::interior_updates
+    };
     t.btree_node_update_key(iter.iter(), node, n,
                             CommitOpts::new()
-                                .watermark(Watermark::interior_updates)
+                                .watermark(watermark)
                                 .flags(CommitFlags::JOURNAL_RECLAIM | CommitFlags::NO_ENOSPC | CommitFlags::NO_CHECK_RW),
                             failed.is_empty())
 }

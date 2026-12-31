@@ -695,6 +695,35 @@ impl<'t> InteriorUpdate<'t> {
             trans.relock_from(paths)?;
         }
 
+        /*
+         * On zoned SWR-btree filesystems, each uncompleted `BtreeUpdate` in
+         * `interior_updates.unwritten` pins its SWR `OpenBucket` (and thus an
+         * entire physical `open_zone`) until single-threaded `updates_work`
+         * commits it. Bound the `unwritten` backlog for all callers below
+         * `Watermark::interior_updates` (including `swr_rewrite_node`) so
+         * background/rewrite bursts cannot fill all hardware `open_zones` and
+         * deadlock `updates_work` if its commit triggers a `split_leaf`.
+         */
+        if watermark < wm::interior_updates && fs.zoned_interior_updates_congested(watermark) {
+            trans.unlock_long_from(paths, crate::ret_ip!());
+            let wait_jiffies = (crate::os::kernel::HZ / 2).max(1) as isize;
+            while fs.zoned_interior_updates_congested(watermark) &&
+                  fs.journal.error().is_ok() &&
+                  !fs.flags.get(FsFlag::emergency_ro)
+            {
+                fs.btree.interior_updates.kick();
+                let _ = trans.wait_until_timeout_in(
+                    paths,
+                    &fs.btree.interior_updates.wait,
+                    || (!fs.zoned_interior_updates_congested(watermark) ||
+                        fs.journal.error().is_err() ||
+                        fs.flags.get(FsFlag::emergency_ro)).then_some(()),
+                    wait_jiffies,
+                );
+            }
+            trans.relock_from(paths)?;
+        }
+
         let mut nr_nodes = [0usize; 2];
         let mut level = level_start;
         let level_end = loop {
@@ -986,7 +1015,74 @@ fn update_free(fs: &Fs, owner: UpdateBox) {
     drop(g);
 }
 
+/// Maximum number of queued `InteriorUpdate`s in `g.unwritten` before
+/// non-`interior_updates` callers wait for `updates_work` to drain them on a
+/// zoned SWR-btree filesystem.
+///
+/// Each SWR `btree` bucket holds `bucket_sectors / btree_sectors` nodes and
+/// stays `SUB_STATE_OPEN` (pinning 1 physical open zone) until `updates_work`
+/// completes every `BtreeUpdate` referencing it. Bounding `unwritten` to at
+/// most `(effective_max_open / 4)` buckets worth of updates (clamped to
+/// `[2, 32]`) keeps SWR btree open-zone usage strictly bounded while
+/// preserving pipelining throughput for `updates_work`.
+pub(crate) fn zoned_max_unwritten_updates(effective_max_open: u32, bucket_sectors: u32, btree_sectors: u32) -> usize {
+    if effective_max_open == 0 {
+        return usize::MAX;
+    }
+    let max_btree_zones = (effective_max_open / 4).max(1) as usize;
+    let nodes_per_bucket = (bucket_sectors / btree_sectors.max(1)).max(1) as usize;
+    max_btree_zones.saturating_mul(nodes_per_bucket).clamp(2, 32)
+}
+
 impl Fs {
+    /// True when a zoned SWR-btree device has enough queued `unwritten`
+    /// interior updates (or open-zone pressure at `watermark` with non-empty
+    /// `unwritten`) that non-`interior_updates` callers must wait for
+    /// `updates_work` to drain and release SWR btree `OpenBucket`s first.
+    ///
+    /// Always returns `false` when `unwritten` is empty so callers never wait
+    /// when `updates_work` has no work to complete and wake them.
+    pub(crate) fn zoned_interior_updates_congested(&self, watermark: crate::alloc::foreground::Watermark) -> bool {
+        use crate::alloc::foreground::{zoned_open_zones_limit, Watermark as wm};
+        if watermark >= wm::interior_updates || !self.feature(crate::format::SbFeature::zoned) {
+            return false;
+        }
+
+        let mut max_unwritten = usize::MAX;
+        let mut dev_pressure = false;
+        {
+            let rcu = crate::util::rcu::read_lock();
+            let btree_sectors = self.btree_sectors();
+            for ca in self.rw_devs_rcu(&rcu) {
+                if !ca.zoned_btree_uses_swr() {
+                    continue;
+                }
+                let Some(z) = ca.zoned() else { continue };
+                if z.effective_max_open == 0 {
+                    continue;
+                }
+                let cap = zoned_max_unwritten_updates(
+                    z.effective_max_open,
+                    u32::from(ca.mi.get().bucket_size),
+                    btree_sectors,
+                );
+                max_unwritten = max_unwritten.min(cap);
+
+                let limit = zoned_open_zones_limit(z.effective_max_open, watermark);
+                if z.open_zones.load(Acquire) >= limit {
+                    dev_pressure = true;
+                }
+            }
+        }
+
+        if max_unwritten == usize::MAX {
+            return false;
+        }
+
+        let unwritten = self.btree.interior_updates.lock.lock().unwritten.len();
+        unwritten >= max_unwritten || (dev_pressure && unwritten > 0)
+    }
+
     pub fn btree_interior_updates_pending(&self) -> bool {
         !self.btree.interior_updates.lock.lock().live.is_empty()
     }
@@ -1048,4 +1144,24 @@ pub fn btree_roots_to_journal_entries(fs: &Fs, w: &mut EntryWriter<'_>, skip: Bt
 /// largest: root_journal_res.
 pub(crate) fn roots_journal_u64s(nr: u32) -> u32 {
     nr * (JSET_KEYS_U64s + BKEY_BTREE_PTR_U64s_MAX) as u32
+}
+
+#[cfg(test)]
+mod zoned_interior_backlog_tests {
+    use super::zoned_max_unwritten_updates;
+
+    #[test]
+    fn zoned_max_unwritten_updates_bounds_open_zones() {
+        assert_eq!(zoned_max_unwritten_updates(0, 4096, 512), usize::MAX);
+        // 32 open zones, 2 MiB buckets (8 x 256 KiB btree nodes): capped at 32 updates (~4 open zones)
+        assert_eq!(zoned_max_unwritten_updates(32, 4096, 512), 32);
+        // 64 open zones, 2 MiB buckets: still capped at 32 updates (~4 open zones)
+        assert_eq!(zoned_max_unwritten_updates(64, 4096, 512), 32);
+        // 6 open zones (stress QEMU), 2 MiB buckets: 1 zone * 8 = 8 updates
+        assert_eq!(zoned_max_unwritten_updates(6, 4096, 512), 8);
+        // 6 open zones, 1:1 bucket/node: clamped to minimum 2 updates
+        assert_eq!(zoned_max_unwritten_updates(6, 512, 512), 2);
+        // 16 open zones, 512 KiB buckets (2 x 256 KiB nodes): 4 * 2 = 8 updates
+        assert_eq!(zoned_max_unwritten_updates(16, 1024, 512), 8);
+    }
 }
